@@ -1,0 +1,9 @@
+fn lane in[i32 lane] out[f64] @parallel[65] {
+  return as[f64, lane];
+}
+fn main in[] out[i32] {
+  fork lane;
+  f64 s = start lane;
+  print in[s];
+  return 0;
+}

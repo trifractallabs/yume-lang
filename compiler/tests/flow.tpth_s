@@ -1,0 +1,27 @@
+object Rgb {
+  i32 r;
+  i32 g;
+  i32 b;
+}
+object Vec {
+  i32 r;
+  i32 g;
+  i32 b;
+  i32 a;
+}
+flow Rgb to Vec {
+  r = r;
+  g = g;
+  b = b;
+}
+fn main in[] out[i32] {
+  Rgb s;
+  s.r = 1;
+  s.g = 2;
+  s.b = 3;
+  Vec d = formatconvert in[s];
+  bool ok = s $= d;
+  i32 hit = 0;
+  if ok { hit = 1; }
+  return d.r + d.g + d.b + d.a + hit;
+}

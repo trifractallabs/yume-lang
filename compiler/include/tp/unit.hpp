@@ -14,7 +14,7 @@ enum class ExprKind : uint8_t {
 };
 
 enum class StmtKind : uint8_t {
-  Decl, Assign, Return, If, Loop, Leave, Store, CallStmt, Do, Lock, Unlock, Hold, Fork, Finish, Time, Continue
+  Decl, Assign, Return, If, Loop, Leave, Store, CallStmt, Do, Lock, Unlock, Hold, Fork, Finish, Time, Continue, Pause, Init, Defer, OnFail, FailDefer
 };
 
 struct Expr {
@@ -43,6 +43,8 @@ struct Stmt {
   std::vector<Stmt> no;
   std::vector<std::unique_ptr<Expr>> list;
   std::string label;
+  /* @vectorize on this statement. A do the compiler cannot widen stays scalar. */
+  bool vectorize = false;
   int line = 1;
   int col = 1;
 };
@@ -53,8 +55,22 @@ struct Function {
   std::unique_ptr<Expr> require;
   int divzero = 0;
   int parallel = 0;
+  /* Empty, or one of mul_pow2, ident, all. Stage 1.3. Not a pass by itself. */
+  std::string jit_hint;
   bool method = false;
   const Atom* here = nullptr;
+  /* out[here]. The body is a template. lower skips it. */
+  bool abstract_fn = false;
+  bool chain = false;
+  std::string chain_param;
+  int chain_at = -1;
+  const Atom* chain_in = nullptr;
+  const Atom* chain_out = nullptr;
+  /* 0 off, 1 @comptime, 2 @compeval. */
+  int comptime = 0;
+  bool gpu = false;
+  /* @vectorize. A do that is not a straight map warns and stays scalar. */
+  bool vectorize = false;
 };
 
 struct Unit {
@@ -63,6 +79,8 @@ struct Unit {
   const Atom* atom_i64 = nullptr;
   const Atom* atom_bool = nullptr;
   const Atom* atom_f64 = nullptr;
+  const Atom* atom_i32x8 = nullptr;
+  const Atom* atom_f64x4 = nullptr;
 };
 
 /* Bind names to the type map. The tree still has every width. */

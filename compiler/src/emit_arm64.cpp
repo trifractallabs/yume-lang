@@ -138,6 +138,10 @@ std::string emit_arm64(const Program& prog) {
           out += "    mov w0, #30\n    bl sysconf\n    mov x1, x0\n    mov w0, #86\n    bl sysconf\n    mul x0, x0, x1\n";
           out += "    str x0, [sp, #" + slot(in.dst) + "]\n";
           break;
+        case Op::Mutate:
+          throw Fail("arm64", "mutate is a host fork", in.line, 0);
+        case Op::Replace:
+          throw Fail("arm64", "replace is a jit hook", in.line, 0);
         case Op::Not:
           out += "    ldr w8, [sp, #" + slot(in.lhs) + "]\n";
           out += "    cmp w8, #0\n    cset w8, eq\n";

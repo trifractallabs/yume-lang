@@ -2,14 +2,16 @@ CXX = g++
 CXXFLAGS = -std=c++20 -Wall -Wextra -Werror -O2 -Iinclude
 
 SRC = src/diag.cpp src/types.cpp src/lex.cpp src/bind.cpp src/lower.cpp src/arith.cpp src/eval.cpp src/device.cpp \
-      src/jit.cpp src/emit.cpp src/emit_amd64.cpp src/emit_arm64.cpp src/emit_cpp.cpp src/emit_spirv.cpp src/main.cpp
+      src/jit.cpp src/emit.cpp src/emit_amd64.cpp src/emit_arm64.cpp src/emit_cpp.cpp src/emit_spirv.cpp src/flow.cpp \
+      src/mutate.cpp src/main.cpp
 
 .PHONY: all test clean
 
 all: tpcc
 
-tpcc: $(SRC) include/tp/diag.hpp include/tp/types.hpp include/tp/token.hpp include/tp/unit.hpp include/tp/bytecode.hpp include/tp/arch.hpp include/tp/pointer.hpp include/tp/arith.hpp include/tp/eval.hpp include/tp/target.hpp include/tp/jit.hpp
-	$(CXX) $(CXXFLAGS) -o tpcc $(SRC) -ldl
+tpcc: $(SRC) src/rt_rng.c include/tp/diag.hpp include/tp/types.hpp include/tp/token.hpp include/tp/unit.hpp include/tp/bytecode.hpp include/tp/arch.hpp include/tp/pointer.hpp include/tp/arith.hpp include/tp/eval.hpp include/tp/target.hpp include/tp/jit.hpp include/tp/flow.hpp include/tp/mutate.hpp
+	gcc -Wall -Wextra -Werror -O2 -c src/rt_rng.c -o rt_rng.o
+	$(CXX) $(CXXFLAGS) -o tpcc $(SRC) rt_rng.o -ldl -pthread
 
 test: tpcc
 	./tpcc --run tests/add.tpth_s | grep -qx 'result 42'
@@ -78,6 +80,145 @@ test: tpcc
 	./tpcc --asm /tmp/tpcc_call.s tests/call.tpth_s
 	gcc -o /tmp/tpcc_call /tmp/tpcc_call.s
 	set +e; /tmp/tpcc_call; code=$$?; set -e; test $$code -eq 42
+	./tpcc --flow tests/loop.tpth_s
+	grep -q 'branch.bool_false' tests/loop.tpth_fh
+	grep -q 'branch.jump' tests/loop.tpth_fh
+	grep -q 'back 1' tests/loop.tpth_fh
+	grep -q 'depend.back' tests/loop.tpth_fh
+	grep -q '<<<start_loop_annot>>>' tests/loop.tpth_fh
+	grep -q 'call.loop' tests/loop.tpth_fh
+	grep -q 'fn hidden' tests/loop.tpth_fh
+	grep -q 'kind 4 5 loop' tests/loop.tpth_f
+	grep -q 'kind 1 1 bool_false' tests/loop.tpth_f
+	grep -q 'kind 4 1 call' tests/loop.tpth_f
+	grep -q '<<<start_flow_annot>>>' tests/loop.tpth_f
+	grep -q '<<<---------break----->>>' tests/loop.tpth_fh
+	grep -q '<<<attri_annot>>>' tests/loop.tpth_fh
+	rm -f tests/loop.tpth_f tests/loop.tpth_fh
+	./tpcc --flow tests/call.tpth_s
+	grep -q 'call.call' tests/call.tpth_fh
+	grep -q 'effect pure' tests/call.tpth_fh
+	grep -q '@call ann 0' tests/call.tpth_fh
+	rm -f tests/call.tpth_f tests/call.tpth_fh
+	./tpcc --flow tests/range.tpth_s
+	grep -q 'branch.range_out' tests/range.tpth_fh
+	grep -q 'kind 1 3 range_out' tests/range.tpth_f
+	rm -f tests/range.tpth_f tests/range.tpth_fh
+	./tpcc --flow tests/mxout.tpth_s
+	grep -q '@mark mutex' tests/mxout.tpth_fh
+	grep -q 'fn 0 main effect pure' tests/mxout.tpth_fh
+	grep -q '<<<start_attribute_annot>>>' tests/mxout.tpth_f
+	rm -f tests/mxout.tpth_f tests/mxout.tpth_fh
+	./tpcc --mutate tests/add.tpth_s
+	git --git-dir=tests/add.tpth_s.tpth_fork.git log --format=%s fn/main | grep -q '^mutate main'
+	git --git-dir=tests/add.tpth_s.tpth_fork.git diff fn/main~1 fn/main | grep -q '42'
+	rm -rf tests/add.tpth_s.tpth_fork.git
+	./tpcc --run tests/fork.tpth_s | grep -qx 'result 1'
+	git --git-dir=tests/fork.tpth_s.tpth_fork.git log --format=%s fn/base | grep -q '^mutate base'
+	git --git-dir=tests/fork.tpth_s.tpth_fork.git diff fn/base~1 fn/base | grep -q 'imm 2'
+	rm -rf tests/fork.tpth_s.tpth_fork.git
+	if ./tpcc --rewrite tests/fork.tpth_s >/tmp/tpcc_rw.err 2>&1; then echo 'disagreeing rewrite was accepted'; exit 1; fi
+	grep -q 'rewrite disagrees' /tmp/tpcc_rw.err
+	git --git-dir=tests/fork.tpth_s.tpth_fork.git log --format=%s fn/base | grep -q 'origin base'
+	git --git-dir=tests/fork.tpth_s.tpth_fork.git log --format=%s fn/base | grep -q 'disagree'
+	rm -rf tests/fork.tpth_s.tpth_fork.git
+	./tpcc --rewrite tests/same.tpth_s >/tmp/tpcc_same.err
+	git --git-dir=tests/same.tpth_s.tpth_fork.git log --format=%s fn/base | grep -q 'origin base'
+	git --git-dir=tests/same.tpth_s.tpth_fork.git log --format=%s fn/base | grep -q ' agree '
+	rm -rf tests/same.tpth_s.tpth_fork.git
+	./tpcc --run tests/pow.tpth_s | grep -qx 'result 32'
+	./tpcc --asm /tmp/tpcc_pow.s tests/pow.tpth_s
+	gcc -o /tmp/tpcc_pow /tmp/tpcc_pow.s
+	set +e; /tmp/tpcc_pow; code=$$?; set -e; test $$code -eq 32
+	./tpcc --run tests/floor.tpth_s | grep -qx 'result 7'
+	./tpcc --asm /tmp/tpcc_floor.s tests/floor.tpth_s
+	gcc -o /tmp/tpcc_floor /tmp/tpcc_floor.s
+	set +e; /tmp/tpcc_floor; code=$$?; set -e; test $$code -eq 7
+	if ./tpcc --run tests/powbad.tpth_s >/tmp/tpcc_powbad.err 2>&1; then echo 'negative power was accepted'; exit 1; fi
+	grep -q 'negative power' /tmp/tpcc_powbad.err
+	./tpcc --flow tests/loop.tpth_s
+	grep -q 'span ' tests/loop.tpth_fh
+	rm -f tests/loop.tpth_f tests/loop.tpth_fh
+	./tpcc --run tests/hint.tpth_s | grep -qx 'result 24'
+	./tpcc --dump-bytecode tests/hint.tpth_s | grep -q 'shl i32'
+	./tpcc --asm /tmp/tpcc_hint.s tests/hint.tpth_s
+	gcc -o /tmp/tpcc_hint /tmp/tpcc_hint.s
+	set +e; /tmp/tpcc_hint; code=$$?; set -e; test $$code -eq 24
+	./tpcc --flow tests/hint.tpth_s
+	grep -q 'jit_hint mul_pow2' tests/hint.tpth_fh
+	rm -f tests/hint.tpth_f tests/hint.tpth_fh
+	./tpcc --run tests/hintid.tpth_s | grep -qx 'result 5'
+	./tpcc --dump-bytecode tests/hintid.tpth_s | grep -q 'mov i32'
+	if ./tpcc --run tests/hintbad.tpth_s >/tmp/tpcc_hintbad.err 2>&1; then echo 'unknown jit_hint was accepted'; exit 1; fi
+	grep -q 'not in this stage' /tmp/tpcc_hintbad.err
+	./tpcc --run tests/hintbit.tpth_s | grep -qx 'result 6'
+	./tpcc --dump-bytecode tests/hintbit.tpth_s | awk '/^fn id /,/^fn main /' > /tmp/tpcc_hintbit.txt
+	if grep -q 'or i32' /tmp/tpcc_hintbit.txt; then echo 'or 0 was left'; exit 1; fi
+	./tpcc --run tests/hintnot.tpth_s | grep -qx 'result 1'
+	./tpcc --dump-bytecode tests/hintnot.tpth_s | grep -q 'bitnot i32'
+	./tpcc --asm /tmp/tpcc_hintnot.s tests/hintnot.tpth_s
+	gcc -o /tmp/tpcc_hintnot /tmp/tpcc_hintnot.s
+	set +e; /tmp/tpcc_hintnot; code=$$?; set -e; test $$code -eq 1
+	./tpcc --run tests/hintmul.tpth_s | grep -qx 'result 45'
+	./tpcc --dump-bytecode tests/hintmul.tpth_s | grep -q 'shl i32'
+	./tpcc --dump-bytecode tests/hintmul.tpth_s | grep -q 'sub i32'
+	./tpcc --asm /tmp/tpcc_hintmul.s tests/hintmul.tpth_s
+	gcc -o /tmp/tpcc_hintmul /tmp/tpcc_hintmul.s
+	set +e; /tmp/tpcc_hintmul; code=$$?; set -e; test $$code -eq 45
+	./tpcc --run tests/hintshift.tpth_s | grep -qx 'result 32'
+	./tpcc --dump-bytecode tests/hintshift.tpth_s | grep -q 'imm i32 bits=32 5'
+	./tpcc --run tests/hintwide.tpth_s | grep -qx 'result 0'
+	./tpcc --dump-bytecode tests/hintwide.tpth_s | grep -q 'imm i32 bits=32 20'
+	./tpcc --run tests/hintind.tpth_s | grep -qx 'result 42'
+	./tpcc --dump-bytecode tests/hintind.tpth_s | awk '/^fn main /,/^$$/' > /tmp/tpcc_hintind.txt
+	if grep -q 'mul i32' /tmp/tpcc_hintind.txt; then echo 'induction left the multiply'; exit 1; fi
+	./tpcc --asm /tmp/tpcc_hintind.s tests/hintind.tpth_s
+	gcc -o /tmp/tpcc_hintind /tmp/tpcc_hintind.s
+	set +e; /tmp/tpcc_hintind; code=$$?; set -e; test $$code -eq 42
+	./tpcc --run tests/hintkeep.tpth_s | grep -qx 'result 44'
+	./tpcc --dump-bytecode tests/hintkeep.tpth_s | grep -q 'mul i32'
+	./tpcc --run tests/coro.tpth_s | grep -qx 'result 3'
+	./tpcc --asm /tmp/tpcc_coro.s tests/coro.tpth_s
+	gcc -o /tmp/tpcc_coro /tmp/tpcc_coro.s
+	set +e; /tmp/tpcc_coro; code=$$?; set -e; test $$code -eq 3
+	if ./tpcc --run tests/corodone.tpth_s >/tmp/tpcc_corodone.err 2>&1; then echo 'a finished coroutine resumed'; exit 1; fi
+	grep -q 'coroutine is finished' /tmp/tpcc_corodone.err
+	./tpcc --run tests/corolater.tpth_s | grep -qx 'result 178'
+	./tpcc --asm /tmp/tpcc_corolater.s tests/corolater.tpth_s
+	gcc -o /tmp/tpcc_corolater /tmp/tpcc_corolater.s
+	set +e; /tmp/tpcc_corolater; code=$$?; set -e; test $$code -eq 178
+	./tpcc --run tests/corodo.tpth_s | grep -qx 'result 7'
+	./tpcc --asm /tmp/tpcc_corodo.s tests/corodo.tpth_s
+	gcc -o /tmp/tpcc_corodo /tmp/tpcc_corodo.s
+	set +e; /tmp/tpcc_corodo; code=$$?; set -e; test $$code -eq 7
+	./tpcc --run tests/coronest.tpth_s | grep -qx 'result 27'
+	./tpcc --asm /tmp/tpcc_coronest.s tests/coronest.tpth_s
+	gcc -o /tmp/tpcc_coronest /tmp/tpcc_coronest.s
+	set +e; /tmp/tpcc_coronest; code=$$?; set -e; test $$code -eq 27
+	./tpcc --run tests/corostmt.tpth_s | grep -qx 'result 2'
+	if ./tpcc --run tests/coroself.tpth_s >/tmp/tpcc_coroself.err 2>&1; then echo 'a coroutine resumed itself'; exit 1; fi
+	grep -q 'coroutine is already running' /tmp/tpcc_coroself.err
+	./tpcc --asm /tmp/tpcc_coroself.s tests/coroself.tpth_s
+	gcc -o /tmp/tpcc_coroself /tmp/tpcc_coroself.s
+	set +e; /tmp/tpcc_coroself; code=$$?; set -e; test $$code -ne 0
+	./tpcc --run tests/corof64.tpth_s | grep -qx 'result 1'
+	./tpcc --asm /tmp/tpcc_corof64.s tests/corof64.tpth_s
+	gcc -o /tmp/tpcc_corof64 /tmp/tpcc_corof64.s
+	set +e; /tmp/tpcc_corof64; code=$$?; set -e; test $$code -eq 1
+	./tpcc --run tests/f64cmp.tpth_s | grep -qx 'result 1'
+	./tpcc --asm /tmp/tpcc_f64cmp.s tests/f64cmp.tpth_s
+	gcc -o /tmp/tpcc_f64cmp /tmp/tpcc_f64cmp.s
+	set +e; /tmp/tpcc_f64cmp; code=$$?; set -e; test $$code -eq 1
+	./tpcc --run tests/ns.tpth_s | grep -qx 'result 4'
+	./tpcc --asm /tmp/tpcc_ns.s tests/ns.tpth_s
+	gcc -o /tmp/tpcc_ns /tmp/tpcc_ns.s
+	set +e; /tmp/tpcc_ns; code=$$?; set -e; test $$code -eq 4
+	./tpcc --run tests/tpl.tpth_s | grep -qx 'result 7'
+	./tpcc --run tests/tpli64.tpth_s | grep -qx 'result 7'
+	./tpcc --dump-bytecode tests/tpli64.tpth_s | grep -q 'i64 bits=64'
+	./tpcc --flow tests/jit.tpth_s
+	grep -q '@mark inlined' tests/jit.tpth_fh
+	rm -f tests/jit.tpth_f tests/jit.tpth_fh
 	./tpcc --target cpp /tmp/tpcc_call.cpp tests/call.tpth_s
 	g++ -o /tmp/tpcc_call_cpp /tmp/tpcc_call.cpp
 	set +e; /tmp/tpcc_call_cpp; code=$$?; set -e; test $$code -eq 42
@@ -157,6 +298,11 @@ test: tpcc
 	grep -q 'jit sum_n run=cpu reason=scalar gpu-ops=yes dirty=- jit-fn=- check=-' /tmp/tpcc_jit.out
 	grep -qx 'result 0' /tmp/tpcc_jit.out || grep -q '^result 0$$' /tmp/tpcc_jit.out
 	awk '/^jit sum_n / { for (i = 1; i <= NF; i++) if ($$i ~ /^interp_us=/) interp = substr($$i, 11) } /^jit hot / { for (i = 1; i <= NF; i++) if ($$i ~ /^native_us=/) native = substr($$i, 11) } END { if (native+0 <= 0 || interp+0 <= native+0) exit 1 }' /tmp/tpcc_jit.out
+	./tpcc --jit tests/jitround.tpth_s >/tmp/tpcc_jitround.out
+	grep -q 'jit hot .*dirty=yes jit-fn=yes check=same hook=replace warn=1' /tmp/tpcc_jitround.out
+	grep -qx 'result 0' /tmp/tpcc_jitround.out
+	if ./tpcc --jit tests/jitreplbad.tpth_s >/tmp/tpcc_jitreplbad.err 2>&1; then echo 'a different shape was accepted'; exit 1; fi
+	grep -q 'replace wants the same shape' /tmp/tpcc_jitreplbad.err
 	./tpcc --run tests/mix.tpth_s | grep -qx 'result 0'
 	./tpcc --asm /tmp/tpcc_mix.s tests/mix.tpth_s
 	gcc -o /tmp/tpcc_mix /tmp/tpcc_mix.s
@@ -193,6 +339,117 @@ test: tpcc
 	printf '0\n1\n' | cmp -s - /tmp/tpcc_bmpfit.out
 	test ! -e /tmp/tpcc_past.bmp
 	test -s /tmp/tpcc_fit.bmp
+	./tpcc --run tests/tern.tpth_s | grep -qx 'result 2'
+	./tpcc --asm /tmp/tpcc_tern.s tests/tern.tpth_s
+	gcc -o /tmp/tpcc_tern /tmp/tpcc_tern.s rt_rng.o
+	set +e; /tmp/tpcc_tern; code=$$?; set -e; test $$code -eq 2
+	./tpcc --run tests/pair.tpth_s | grep -qx 'result 4'
+	./tpcc --asm /tmp/tpcc_pair.s tests/pair.tpth_s
+	gcc -o /tmp/tpcc_pair /tmp/tpcc_pair.s
+	set +e; /tmp/tpcc_pair; code=$$?; set -e; test $$code -eq 4
+	./tpcc --run tests/here.tpth_s | grep -qx 'result 5'
+	./tpcc --asm /tmp/tpcc_here.s tests/here.tpth_s
+	gcc -o /tmp/tpcc_here /tmp/tpcc_here.s
+	set +e; /tmp/tpcc_here; code=$$?; set -e; test $$code -eq 5
+	./tpcc --run tests/inc.tpth_s | grep -qx 'result 4'
+	./tpcc --asm /tmp/tpcc_inc.s tests/inc.tpth_s
+	gcc -o /tmp/tpcc_inc /tmp/tpcc_inc.s
+	set +e; /tmp/tpcc_inc; code=$$?; set -e; test $$code -eq 4
+	if ./tpcc --run tests/inclib.tpth_s >/tmp/tpcc_inclib.err 2>&1; then echo 'include lib was accepted'; exit 1; fi
+	grep -q 'include lib is rejected' /tmp/tpcc_inclib.err
+	if ./tpcc --run tests/inchdr.tpth_s >/tmp/tpcc_inchdr.err 2>&1; then echo 'a header was accepted'; exit 1; fi
+	grep -q 'a header is rejected' /tmp/tpcc_inchdr.err
+	./tpcc --run tests/comp.tpth_s | grep -qx 'result 5'
+	./tpcc --asm /tmp/tpcc_comp.s tests/comp.tpth_s
+	gcc -o /tmp/tpcc_comp /tmp/tpcc_comp.s
+	set +e; /tmp/tpcc_comp; code=$$?; set -e; test $$code -eq 5
+	if ./tpcc --run tests/compevalbad.tpth_s >/tmp/tpcc_compeval.err 2>&1; then echo 'a runtime compeval was accepted'; exit 1; fi
+	grep -q 'compeval wants constants' /tmp/tpcc_compeval.err
+	if ./tpcc --asm /tmp/tpcc_compeval.s tests/compevalbad.tpth_s >/tmp/tpcc_compeval.err 2>&1; then echo 'asm accepted a runtime compeval'; exit 1; fi
+	grep -q 'compeval wants constants' /tmp/tpcc_compeval.err
+	./tpcc --run tests/defer.tpth_s | grep -qx 'result 5'
+	./tpcc --asm /tmp/tpcc_defer.s tests/defer.tpth_s
+	gcc -o /tmp/tpcc_defer /tmp/tpcc_defer.s
+	set +e; /tmp/tpcc_defer; code=$$?; set -e; test $$code -eq 5
+	./tpcc --run tests/onfail.tpth_s | grep -qx 'result 7'
+	./tpcc --asm /tmp/tpcc_onfail.s tests/onfail.tpth_s
+	gcc -o /tmp/tpcc_onfail /tmp/tpcc_onfail.s
+	set +e; /tmp/tpcc_onfail; code=$$?; set -e; test $$code -eq 7
+	./tpcc --run tests/faildef.tpth_s | grep -qx 'result 7'
+	./tpcc --asm /tmp/tpcc_faildef.s tests/faildef.tpth_s
+	gcc -o /tmp/tpcc_faildef /tmp/tpcc_faildef.s
+	set +e; /tmp/tpcc_faildef; code=$$?; set -e; test $$code -eq 7
+	./tpcc --run tests/failok.tpth_s | grep -qx 'result 5'
+	./tpcc --asm /tmp/tpcc_failok.s tests/failok.tpth_s
+	gcc -o /tmp/tpcc_failok /tmp/tpcc_failok.s
+	set +e; /tmp/tpcc_failok; code=$$?; set -e; test $$code -eq 5
+	./tpcc --run tests/gpuok.tpth_s | grep -qx 'result 4'
+	./tpcc --asm /tmp/tpcc_gpuok.s tests/gpuok.tpth_s
+	gcc -o /tmp/tpcc_gpuok /tmp/tpcc_gpuok.s
+	set +e; /tmp/tpcc_gpuok; code=$$?; set -e; test $$code -eq 4
+	./tpcc --run tests/page.tpth_s | grep -qx 'result 7'
+	./tpcc --asm /tmp/tpcc_page.s tests/page.tpth_s
+	gcc -o /tmp/tpcc_page /tmp/tpcc_page.s
+	set +e; /tmp/tpcc_page; code=$$?; set -e; test $$code -eq 7
+	./tpcc --run tests/vec.tpth_s | grep -qx 'result 99'
+	./tpcc --asm /tmp/tpcc_vec.s tests/vec.tpth_s
+	gcc -o /tmp/tpcc_vec /tmp/tpcc_vec.s
+	set +e; /tmp/tpcc_vec; code=$$?; set -e; test $$code -eq 99
+	grep -q vpaddd /tmp/tpcc_vec.s
+	./tpcc --run tests/i64v.tpth_s | grep -qx 'result 55'
+	./tpcc --asm /tmp/tpcc_i64v.s tests/i64v.tpth_s
+	gcc -o /tmp/tpcc_i64v /tmp/tpcc_i64v.s
+	set +e; /tmp/tpcc_i64v; code=$$?; set -e; test $$code -eq 55
+	./tpcc --run tests/f64v.tpth_s | grep -qx 'result 55'
+	./tpcc --asm /tmp/tpcc_f64v.s tests/f64v.tpth_s
+	gcc -o /tmp/tpcc_f64v /tmp/tpcc_f64v.s
+	set +e; /tmp/tpcc_f64v; code=$$?; set -e; test $$code -eq 55
+	grep -q vaddpd /tmp/tpcc_f64v.s
+	./tpcc --run tests/flow.tpth_s | grep -qx 'result 7'
+	./tpcc --asm /tmp/tpcc_flow.s tests/flow.tpth_s
+	gcc -o /tmp/tpcc_flow /tmp/tpcc_flow.s
+	set +e; /tmp/tpcc_flow; code=$$?; set -e; test $$code -eq 7
+	./tpcc --run tests/rng.tpth_s >/tmp/tpcc_rng.out
+	printf '2\n1\n0\n0.021024228\n' | cmp -s - /tmp/tpcc_rng.out
+	./tpcc --asm /tmp/tpcc_rng.s tests/rng.tpth_s
+	gcc -o /tmp/tpcc_rng /tmp/tpcc_rng.s rt_rng.o
+	set +e; /tmp/tpcc_rng >/tmp/tpcc_rng.out; code=$$?; set -e; test $$code -eq 3
+	printf '2\n1\n0\n0.021024228\n' | cmp -s - /tmp/tpcc_rng.out
+	./tpcc --run tests/lane.tpth_s >/tmp/tpcc_lane.out
+	printf '10.000000000\n' | cmp -s - /tmp/tpcc_lane.out
+	./tpcc --asm /tmp/tpcc_lane.s tests/lane.tpth_s
+	gcc -pthread -o /tmp/tpcc_lane /tmp/tpcc_lane.s
+	/tmp/tpcc_lane >/tmp/tpcc_lane.out
+	printf '10.000000000\n' | cmp -s - /tmp/tpcc_lane.out
+	if ./tpcc --run tests/lanebad.tpth_s >/tmp/tpcc_lanebad.err 2>&1; then echo '65 lanes were accepted'; exit 1; fi
+	grep -q 'lane count is outside 1 .. 64' /tmp/tpcc_lanebad.err
+	./tpcc --asm /tmp/tpcc_lanebad.s tests/lanebad.tpth_s
+	gcc -pthread -o /tmp/tpcc_lanebad /tmp/tpcc_lanebad.s
+	set +e; /tmp/tpcc_lanebad; code=$$?; set -e; test $$code -ne 0
+	./tpcc --run tests/dot.tpth_s | grep -qx 'result 0'
+	./tpcc --asm /tmp/tpcc_dot.s tests/dot.tpth_s
+	gcc -o /tmp/tpcc_dot /tmp/tpcc_dot.s
+	set +e; /tmp/tpcc_dot; code=$$?; set -e; test $$code -eq 0
+	grep -q vpdpbusd /tmp/tpcc_dot.s
+	if ./tpcc --run tests/ternbad.tpth_s >/tmp/tpcc_ternbad.err 2>&1; then echo 'ordered ternary compare was accepted'; exit 1; fi
+	grep -q 'ordered compare of ternary' /tmp/tpcc_ternbad.err
+	./tpcc --run tests/regf.tpth_s | grep -qx 'result 36'
+	./tpcc --asm /tmp/tpcc_regf.s tests/regf.tpth_s
+	gcc -o /tmp/tpcc_regf /tmp/tpcc_regf.s
+	set +e; /tmp/tpcc_regf; code=$$?; set -e; test $$code -eq 36
+	grep -q 'mulsd %xmm' /tmp/tpcc_regf.s
+	./tpcc --run tests/vecok.tpth_s | grep -qx 'result 99'
+	./tpcc --asm /tmp/tpcc_vecok.s tests/vecok.tpth_s 2>/tmp/tpcc_vecok.err
+	if grep -q 'cannot vectorize this' /tmp/tpcc_vecok.err; then echo 'map was not widened'; exit 1; fi
+	grep -q vpaddd /tmp/tpcc_vecok.s
+	gcc -o /tmp/tpcc_vecok /tmp/tpcc_vecok.s
+	set +e; /tmp/tpcc_vecok; code=$$?; set -e; test $$code -eq 99
+	./tpcc --run tests/vecbad.tpth_s >/tmp/tpcc_vecbad.out 2>/tmp/tpcc_vecbad.err
+	grep -qx 'result 4' /tmp/tpcc_vecbad.out
+	grep -q 'cannot vectorize this' /tmp/tpcc_vecbad.err
+	./tpcc --asm /tmp/tpcc_vecbad.s tests/vecbad.tpth_s 2>/tmp/tpcc_vecbad.err
+	gcc -o /tmp/tpcc_vecbad /tmp/tpcc_vecbad.s
+	set +e; /tmp/tpcc_vecbad; code=$$?; set -e; test $$code -eq 4
 
 clean:
 	rm -f tpcc

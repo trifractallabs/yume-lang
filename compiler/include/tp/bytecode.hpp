@@ -16,7 +16,8 @@ enum class Op : uint16_t {
   Pow, FloorDiv, BitNot, Print, Trap, StaticInit, Fork, Start, Lock, Unlock, Cast, State,
   /* SlotAdd is an address plus a slot count. The interpreter adds cells.
      amd64 subtracts bytes (count * 8): the frame grows downward. */
-  SlotAdd, Clock, Watch, SaveBmp, LoadBytes, LoadBmp
+  SlotAdd, Clock, Watch, SaveBmp, LoadBytes, LoadBmp, Mutate, CoReset, Pause,
+  RngNew, Rand, Randf, Dpbusd, Replace
 };
 
 /* Slot flags. Tracked scalars can be absent. Ephemeral becomes empty after one read. */
@@ -42,6 +43,8 @@ struct Insn {
      stays on the CPU even when every opcode is a GPU opcode. */
   bool gpu = false;
   int line = 1;
+  /* Statement that lowered this instruction. 0 is not a statement. */
+  int span = 0;
   /* Watch label, or the saveArrayAsbmp path. Empty for every other opcode. */
   std::string note;
 };
@@ -65,7 +68,19 @@ struct BcFunc {
   bool scalar_ctrl = false;
   /* 0 trap, 1 stand-in 0, 2 stand-in max. */
   int divzero = 0;
+  int parallel = 0;
+  bool require = false;
+  /* 0 off, 1 may fold, 2 must fold. */
+  int comptime = 0;
+  /* Label id of the failure walk, or -1. */
+  int onfail_lab = -1;
+  bool gpu = false;
+  /* Bit n is Mutator n. One mask for the function, one per slot. */
+  uint16_t fn_mark = 0;
+  std::vector<uint16_t> slot_mark;
   std::vector<uint8_t> flag;
+  /* Stage 1.3. Empty means no strength reduction. */
+  std::string jit_hint;
 };
 
 struct Program {
@@ -86,7 +101,9 @@ std::string dump_program(const Program& prog);
    active may be null. When it is set, call counts and caller edges are recorded.
    printed is set when the program printed, so the driver does not also print `result`. */
 int64_t interpret(const Program& prog, const std::string& entry, Active* active = nullptr, std::string* jit_log = nullptr,
-                  bool* printed = nullptr);
+                  bool* printed = nullptr, const std::string& fork_src = "");
+/* One call, fresh cells. Used to compare two bodies on the same inputs. */
+int64_t call_value(const Program& prog, uint32_t fn, const std::vector<uint64_t>& args);
 std::string active_report(const Program& prog, const Active& active);
 
 }  // namespace tp

@@ -55,6 +55,79 @@ uint64_t result_mask(const BcFunc& fn) {
   return (1ull << fn.shape.outputs[0].atom->bits) - 1ull;
 }
 
+/* A new page. Never writes the page that is already mapped. */
+bool build_native(JitSlot& slot, const BcFunc& fn, const std::vector<uint64_t>& args, uint64_t oracle, int gen, bool clear_hold) {
+  Program one;
+  one.fns.push_back(fn);
+  std::string text;
+  try {
+    text = emit(Target::Amd64, one);
+  } catch (const Fail&) {
+    slot.check = "emit";
+    return false;
+  }
+  std::string stem = "/tmp/tpjit_" + std::to_string(static_cast<long long>(getpid())) + "_" + std::to_string(gen) + "_" + fn.shape.name;
+  std::string asm_path = stem + ".s";
+  std::string so_path = stem + ".so";
+  {
+    std::ofstream out(asm_path);
+    if (!out) {
+      slot.check = "compile-failed";
+      return false;
+    }
+    out << text;
+  }
+  int64_t t0 = now_us();
+  std::string cmd = "gcc -shared -fPIC -o " + so_path + " " + asm_path + " >/tmp/tpjit_gcc.err 2>&1";
+  int rc = std::system(cmd.c_str());
+  slot.compile_us += now_us() - t0;
+  if (rc != 0) {
+    slot.check = "compile-failed";
+    return false;
+  }
+  void* page = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+  if (!page) {
+    slot.check = "compile-failed";
+    return false;
+  }
+  void* code = dlsym(page, fn.shape.name.c_str());
+  if (!code) {
+    dlclose(page);
+    slot.check = "compile-failed";
+    return false;
+  }
+  uint64_t got = call_native(code, fn, args);
+  if ((got & result_mask(fn)) != (oracle & result_mask(fn))) {
+    dlclose(page);
+    slot.check = "dropped";
+    return false;
+  }
+  void* old = slot.page;
+  slot.page = page;
+  slot.code = code;
+  slot.dirty = true;
+  slot.check = "same";
+  if (clear_hold) slot.held = false;
+  if (old && old != page) dlclose(old);
+  return true;
+}
+
+bool abi_ok(JitSlot& slot, const BcFunc& fn, const std::vector<uint64_t>& args) {
+  if (args.size() > 1 || (!fn.shape.outputs.empty() && !scalar_atom(fn.shape.outputs[0].atom))) {
+    slot.dropped = true;
+    slot.check = "abi";
+    return false;
+  }
+  for (const VarShape& in : fn.shape.inputs) {
+    if (!scalar_atom(in.atom)) {
+      slot.dropped = true;
+      slot.check = "abi";
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 void jit_prepare(Jit& jit, const Program& prog) {
@@ -69,85 +142,52 @@ void jit_prepare(Jit& jit, const Program& prog) {
 void jit_consider(Jit& jit, const Program& prog, int index, const std::vector<uint64_t>& args, uint64_t oracle) {
   if (index < 0 || static_cast<size_t>(index) >= jit.slot.size()) return;
   JitSlot& slot = jit.slot[static_cast<size_t>(index)];
-  if (!slot.inlined || slot.dirty || slot.dropped) return;
+  if (!slot.inlined || slot.dirty || slot.dropped || slot.held) return;
   const BcFunc& fn = prog.fns[static_cast<size_t>(index)];
-  if (args.size() > 1 || (!fn.shape.outputs.empty() && !scalar_atom(fn.shape.outputs[0].atom))) {
-    slot.dropped = true;
-    slot.check = "abi";
-    return;
-  }
-  for (const VarShape& in : fn.shape.inputs) {
-    if (!scalar_atom(in.atom)) {
-      slot.dropped = true;
-      slot.check = "abi";
-      return;
-    }
-  }
-  Program one;
-  one.fns.push_back(fn);
-  std::string text;
-  try {
-    text = emit(Target::Amd64, one);
-  } catch (const Fail&) {
-    slot.dropped = true;
-    slot.check = "emit";
-    return;
-  }
-  std::string stem = "/tmp/tpjit_" + std::to_string(static_cast<long long>(getpid())) + "_" + fn.shape.name;
-  std::string asm_path = stem + ".s";
-  std::string so_path = stem + ".so";
-  {
-    std::ofstream out(asm_path);
-    if (!out) {
-      slot.dropped = true;
-      slot.check = "compile-failed";
-      return;
-    }
-    out << text;
-  }
-  int64_t t0 = now_us();
-  std::string cmd = "gcc -shared -fPIC -o " + so_path + " " + asm_path + " >/tmp/tpjit_gcc.err 2>&1";
-  int rc = std::system(cmd.c_str());
-  slot.compile_us = now_us() - t0;
-  if (rc != 0) {
-    slot.dropped = true;
-    slot.check = "compile-failed";
-    return;
-  }
-  void* page = dlopen(so_path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (!page) {
-    slot.dropped = true;
-    slot.check = "compile-failed";
-    return;
-  }
-  void* code = dlsym(page, fn.shape.name.c_str());
-  if (!code) {
-    dlclose(page);
-    slot.dropped = true;
-    slot.check = "compile-failed";
-    return;
-  }
-  uint64_t got = call_native(code, fn, args);
-  if ((got & result_mask(fn)) != (oracle & result_mask(fn))) {
-    dlclose(page);
-    slot.dropped = true;
-    slot.check = "dropped";
-    return;
-  }
-  slot.page = page;
-  slot.code = code;
-  slot.dirty = true;
-  slot.check = "same";
+  if (!abi_ok(slot, fn, args)) return;
+  if (!build_native(slot, fn, args, oracle, jit.gen++, true)) slot.dropped = true;
 }
 
 bool jit_native(Jit& jit, const Program& prog, int index, const std::vector<uint64_t>& args, uint64_t& result) {
   if (index < 0 || static_cast<size_t>(index) >= jit.slot.size()) return false;
   JitSlot& slot = jit.slot[static_cast<size_t>(index)];
-  if (!slot.dirty || !slot.code) return false;
+  if (slot.held || !slot.dirty || !slot.code) return false;
+  const BcFunc& fn = slot.body ? *slot.body : prog.fns[static_cast<size_t>(index)];
   int64_t t0 = now_us();
-  result = call_native(slot.code, prog.fns[static_cast<size_t>(index)], args);
+  result = call_native(slot.code, fn, args);
   slot.native_us += now_us() - t0;
   slot.native_calls++;
+  return true;
+}
+
+void jit_hook(Jit& jit, int index) {
+  if (index < 0 || static_cast<size_t>(index) >= jit.slot.size()) return;
+  JitSlot& slot = jit.slot[static_cast<size_t>(index)];
+  slot.held = true;
+  slot.hook = "replace";
+  slot.warn++;
+}
+
+bool jit_held(const Jit& jit, int index) {
+  if (index < 0 || static_cast<size_t>(index) >= jit.slot.size()) return false;
+  return jit.slot[static_cast<size_t>(index)].held;
+}
+
+bool jit_swap(Jit& jit, int index, BcFunc body, const std::vector<uint64_t>& args, uint64_t oracle) {
+  if (index < 0 || static_cast<size_t>(index) >= jit.slot.size()) return false;
+  JitSlot& slot = jit.slot[static_cast<size_t>(index)];
+  if (!slot.inlined || !abi_ok(slot, body, args)) {
+    slot.held = true;
+    return false;
+  }
+  if (!build_native(slot, body, args, oracle, jit.gen++, true)) {
+    slot.held = true;
+    slot.dropped = true;
+    return false;
+  }
+  slot.body = std::move(body);
+  slot.dropped = false;
+  slot.held = false;
   return true;
 }
 
@@ -163,6 +203,8 @@ std::string jit_report(const Program& prog, const Jit& jit) {
     out += std::string(" dirty=") + (slot.inlined ? (slot.dirty ? "yes" : "-") : "-");
     out += std::string(" jit-fn=") + (slot.dirty ? "yes" : "-");
     out += " check=" + slot.check;
+    out += " hook=" + slot.hook;
+    out += " warn=" + std::to_string(slot.warn);
     out += " compile_us=" + std::to_string(slot.compile_us);
     out += " native_us=" + std::to_string(slot.native_us);
     out += " interp_us=" + std::to_string(slot.interp_us);

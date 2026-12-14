@@ -1,0 +1,6 @@
+fn main in[] out[i32] @require[false] {
+  i32 n = 1;
+  faildefer { n = 7; }
+  onfail { return n; }
+  return 0;
+}

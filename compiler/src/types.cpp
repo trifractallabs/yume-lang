@@ -39,6 +39,10 @@ TypeMap::TypeMap() {
   add_atom(atoms_, "char", Family::Char, 8, "one 8-bit code unit");
   add_atom(atoms_, "size", Family::Size, 64, "unsigned pointer width of this host");
   add_atom(atoms_, "string", Family::String, 0, "variable length, not an atom width");
+  add_atom(atoms_, "i32x8", Family::SignedInt, 32, "avx ymm, 8 i32");
+  add_atom(atoms_, "i64x4", Family::SignedInt, 64, "avx ymm, 4 i64");
+  add_atom(atoms_, "f64x4", Family::Float, 64, "avx ymm, 4 f64");
+  add_atom(atoms_, "rng", Family::UnsignedInt, 64, "mt19937_64 handle");
   for (int i = 0; i < static_cast<int>(atoms_.size()); ++i) by_name_[atoms_[i].name] = i;
 }
 

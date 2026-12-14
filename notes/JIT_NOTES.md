@@ -12,9 +12,7 @@ Not chosen: a solver on every function, equality saturation, capability pointers
 
 ## The annotation the table has to expose
 
-For each name: the decl line, every read line, every write line, and the function it sits in. For each loop: whether it has a cursor that only increments, and the integer names it only reads. For each function: the shape, the calls, and the callers. A call, a method, `start`, and `run` also get an `annptr`: the site, the declaration it points at, and an id for that one invocation. Counts are source sites, not runs. Pass 3 is the dependence map. Pass 4 writes an `O()` only for a loop whose bound is already in the text, walking calls in that map's order. A nested loop on the same cursor does not multiply. The records and the `<<<>>>` view are in [ANALYSIS.md](ANALYSIS.md).
-
-The word-count example is one forward scan. The index is not reset, so the nested loop is still linear in the length of the text. The map costs the same bound, because the slices add up to that length. Space is the text plus the unique keys. That is the kind of fact the table is for. It is not a proof of a hash-map cost the language does not have yet.
+`compiler/tpcc --flow file.tpth_s` writes `file.tpth_f` and `file.tpth_fh` after eval. The index is the bytecode that runs. A row is an edge: a from face, a to face, a family, and a kind that belongs to that family. The families are `branch`, `depend`, `use`, and `call`. `branch.bool_false` and `branch.range_out` are different kinds. Pure, impure, and mutable are the effect attribute of a call, not more kinds. `start` and `run` are impure even when the worker is pure. Counts are bytecode sites, not runs. The records are in [ANALYSIS.md](ANALYSIS.md). Trip counts and the old `O()` pass are not this index.
 
 `compiler/tpcc --active file.tpth_s` records call counts and caller edges while the interpreter runs. The old `python3 aot/tpc.py --analyze` command is gone with the Python compiler.
 
@@ -22,11 +20,13 @@ The word-count example is one forward scan. The index is not reset, so the neste
 
 `@globaloptimize[01]` is the default passes. `02` selects `01`. `03` tags each function from the locked ikitaku verb list, then runs those passes, then turns an integer multiply by a positive power of two into a shift.
 
-`@inlined` on a pure scalar function: the interpreter compiles it and calls that symbol. A function with a side effect, a pointer, or a method is rejected. The compiler already emits a normal call.
+`@inlined` on a pure scalar function: the interpreter compiles it and calls that symbol. A function with a side effect, a pointer, or a method is rejected. The compiler already emits a normal call. `replace in["live", "next"]` is the swap. The hook sets a hold and a warning before any new page exists, and a call of `live` is `jit replace is not ready` until the new page has been checked. The old page is closed after the swap. It is not patched. A different shape is `replace wants the same shape`. The amd64 listing has no JIT, so it rejects the opcode.
+
+`@jit_hint` is stage 1.3, not a second optimizer. The names and the rung table are in [STRENGTH.md](STRENGTH.md). `mul_pow2` and `ident` rewrite that function's bytecode after const-fold. `all` is both. No hint leaves the multiply as a multiply.
 
 ## C++ pipeline, 2026-11-07
 
-The compiler is `compiler/tpcc`. The Python compiler has been removed. This tree is release 1.2 tripar. The system is UMMES (pronounced "yu-mees"): the unified multimodal execution system. One program interprets, compiles, and JIT-compiles.
+The compiler is `compiler/tpcc`. The Python compiler has been removed. This tree is release 1.3 tripar. The system is UMMES (pronounced "yu-mees"): the unified multimodal execution system. One program interprets, compiles, and JIT-compiles.
 
 In the working tree, and covered by `make test`: the state-machine lexer, bind against the type map, typed three-address bytecode as the source of truth after bind, const-fold and DCE before any backend, the arch permission table, amd64 and arm64 listings, C++ transpilation, the interpreter as the CPU oracle, control flow, the shift/div/neg failures, `threads` and `freemem`, the static counts, active call edges, the pointer-kind list, and `cell` (`T*`, `&x`, `*p`). `@inlined` on a pure scalar function compiles that function's bytecode to an amd64 listing while the interpreter is still running, checks the native result against that oracle, then flips the dispatch slot. A scalar loop stays on the CPU even when every opcode is one SPIR-V could print.
 

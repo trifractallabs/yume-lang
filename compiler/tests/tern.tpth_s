@@ -1,0 +1,8 @@
+fn main in[] out[i32] {
+  i32 x = 2;
+  t8 a = as[t8, x];
+  t8 b = 1;
+  t8 c = a + b;
+  t8 n = -1;
+  return as[i32, c] + as[i32, n];
+}

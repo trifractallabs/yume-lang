@@ -160,6 +160,10 @@ std::string emit_cpp(const Program& prog) {
           out += "    if (tp_pages < 0 || tp_page < 0) abort();\n";
           out += "    " + slot(in.dst) + " = static_cast<int64_t>(tp_pages) * static_cast<int64_t>(tp_page);\n  }\n";
           break;
+        case Op::Mutate:
+          throw Fail("cpp", "mutate is a host fork", in.line, 0);
+        case Op::Replace:
+          throw Fail("cpp", "replace is a jit hook", in.line, 0);
         case Op::Addr:
           out += "  " + slot(in.dst) + " = &" + slot(in.lhs) + ";\n";
           break;

@@ -3,6 +3,7 @@
 #include "tp/bytecode.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -22,11 +23,18 @@ struct JitSlot {
   uint64_t native_calls = 0;
   uint64_t interp_calls = 0;
   std::string check = "-";
+  /* Set by the replace hook before a new page exists. Native exec stays off
+     until the swap has been checked. The old page is not written. */
+  bool held = false;
+  int warn = 0;
+  std::string hook = "-";
+  std::optional<BcFunc> body;
 };
 
 struct Jit {
   std::vector<JitSlot> slot;
   bool any = false;
+  int gen = 0;
 };
 
 void jit_prepare(Jit& jit, const Program& prog);
@@ -34,6 +42,14 @@ void jit_prepare(Jit& jit, const Program& prog);
    once, checks the native result against that oracle, then flips the slot. */
 void jit_consider(Jit& jit, const Program& prog, int index, const std::vector<uint64_t>& args, uint64_t oracle);
 bool jit_native(Jit& jit, const Program& prog, int index, const std::vector<uint64_t>& args, uint64_t& result);
+/* Ahead of a swap. The next exec of this function is refused until jit_swap
+   clears the hold. warn counts how many times the hook ran. */
+void jit_hook(Jit& jit, int index);
+bool jit_held(const Jit& jit, int index);
+/* Compile body under its own name, check it, then point the slot at the new
+   page. The previous page is closed only after that. A failed check leaves
+   the hold set, so the old page is not entered either. */
+bool jit_swap(Jit& jit, int index, BcFunc body, const std::vector<uint64_t>& args, uint64_t oracle);
 std::string jit_report(const Program& prog, const Jit& jit);
 
 }  // namespace tp

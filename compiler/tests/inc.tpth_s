@@ -1,0 +1,5 @@
+include "tests/inc_a.tpth_s";
+include "tests/inc_a.tpth_s";
+fn main in[] out[i32] {
+  return plus in[3];
+}

@@ -1,0 +1,6 @@
+fn main in[] out[i32] {
+  t8 a = 1;
+  t8 b = 0;
+  bool c = a < b;
+  return 0;
+}

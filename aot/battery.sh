@@ -14,10 +14,10 @@ rustc -C opt-level=3 -o /tmp/battery_rs aot/battery.rs || exit 1
 echo "--- toplethos, UMMES ---"
 make -C compiler tpcc
 compiler/tpcc --asm /tmp/battery_tp.s aot/naive.tpth_s || exit 1
-gcc -o /tmp/battery_tp /tmp/battery_tp.s || exit 1
+gcc -pthread -o /tmp/battery_tp /tmp/battery_tp.s || exit 1
 /usr/bin/time -f 'naive wall %e sec' /tmp/battery_tp
 compiler/tpcc --run aot/naive.tpth_s
 compiler/tpcc --asm /tmp/battery_smart.s aot/smart.tpth_s || exit 1
-gcc -o /tmp/battery_smart /tmp/battery_smart.s || exit 1
+gcc -pthread -o /tmp/battery_smart /tmp/battery_smart.s || exit 1
 /usr/bin/time -f 'smart wall %e sec' /tmp/battery_smart
 

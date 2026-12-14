@@ -1,0 +1,19 @@
+fn child in[] out[i32] {
+  i32 n = 2;
+  pause n;
+  n = n + 3;
+  return n;
+}
+fn parent in[] out[i32] {
+  initialize child;
+  i32 a = resume child;
+  pause a;
+  i32 b = resume child;
+  return a + b;
+}
+fn main in[] out[i32] {
+  initialize parent;
+  i32 x = resume parent;
+  i32 y = resume parent;
+  return x * 10 + y;
+}

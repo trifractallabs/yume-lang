@@ -41,6 +41,7 @@ constexpr uint32_t kOpBrRange = 1u << 25;
 constexpr uint32_t kOpAddr = 1u << 26;
 constexpr uint32_t kOpLoad = 1u << 27;
 constexpr uint32_t kOpStore = 1u << 28;
+constexpr uint32_t kOpBitNot = 1u << 29;
 
 struct ArchRow {
   Target target;
@@ -55,10 +56,18 @@ constexpr uint32_t kCpuInt = kIntArith | kOpNeg | kOpBrRange | kOpCall;
 constexpr uint32_t kGpuInt = kIntArith | kOpNeg | kOpBrRange;
 
 inline constexpr ArchRow kArch[] = {
-    {Target::Amd64, "i32", kCpuInt | kOpThreads},
-    {Target::Amd64, "i64", kCpuInt | kOpFreemem},
+    {Target::Amd64, "i32", kCpuInt | kOpThreads | kOpBitNot},
+    {Target::Amd64, "i64", kCpuInt | kOpFreemem | kOpBitNot},
     {Target::Amd64, "bool", kBoolOps | kOpRet | kOpCall},
     {Target::Amd64, "f64", kOpImm | kOpMov | kOpAdd | kOpSub | kOpMul | kOpDiv | kOpNeg | kOpRet | kOpCall | kOpLoad | kOpStore},
+    {Target::Amd64, "t1", kOpImm | kOpMov | kOpAdd | kOpSub | kOpNeg | kOpRet | kOpCall},
+    {Target::Amd64, "t8", kOpImm | kOpMov | kOpAdd | kOpSub | kOpNeg | kOpRet | kOpCall},
+    {Target::Amd64, "t16", kOpImm | kOpMov | kOpAdd | kOpSub | kOpNeg | kOpRet | kOpCall},
+    {Target::Amd64, "t32", kOpImm | kOpMov | kOpAdd | kOpSub | kOpNeg | kOpRet | kOpCall},
+    {Target::Amd64, "i32x8", kOpImm | kOpAdd | kOpSub | kOpMul | kOpMov},
+    {Target::Amd64, "i64x4", kOpImm | kOpAdd | kOpSub | kOpMul | kOpMov},
+    {Target::Amd64, "f64x4", kOpImm | kOpAdd | kOpSub | kOpMul | kOpMov},
+    {Target::Amd64, "rng", kOpMov | kOpRet | kOpCall},
     {Target::Arm64, "i32", kCpuInt | kOpThreads},
     {Target::Arm64, "i64", kCpuInt | kOpFreemem},
     {Target::Arm64, "bool", kBoolOps},
@@ -116,6 +125,8 @@ inline uint32_t arch_bit(Op op) {
       return kOpNot;
     case Op::Neg:
       return kOpNeg;
+    case Op::BitNot:
+      return kOpBitNot;
     case Op::Br:
       return kOpBr;
     case Op::BrRange:
@@ -136,7 +147,6 @@ inline uint32_t arch_bit(Op op) {
     case Op::Label:
     case Op::Pow:
     case Op::FloorDiv:
-    case Op::BitNot:
     case Op::Print:
     case Op::Trap:
     case Op::StaticInit:
@@ -152,6 +162,14 @@ inline uint32_t arch_bit(Op op) {
     case Op::SaveBmp:
     case Op::LoadBytes:
     case Op::LoadBmp:
+    case Op::Mutate:
+    case Op::CoReset:
+    case Op::Pause:
+    case Op::RngNew:
+    case Op::Rand:
+    case Op::Randf:
+    case Op::Dpbusd:
+    case Op::Replace:
       return 0;
   }
   return 0;
@@ -201,6 +219,8 @@ inline const char* arch_op_name(Op op) {
       return "not";
     case Op::Neg:
       return "neg";
+    case Op::BitNot:
+      return "bitnot";
     case Op::Jmp:
       return "jmp";
     case Op::Br:
@@ -215,6 +235,8 @@ inline const char* arch_op_name(Op op) {
       return "threads";
     case Op::Freemem:
       return "freemem";
+    case Op::Mutate:
+      return "mutate";
     case Op::Addr:
       return "addr";
     case Op::Load:
@@ -225,8 +247,6 @@ inline const char* arch_op_name(Op op) {
       return "pow";
     case Op::FloorDiv:
       return "floordiv";
-    case Op::BitNot:
-      return "bitnot";
     case Op::Print:
       return "print";
     case Op::Trap:
@@ -302,6 +322,12 @@ inline bool amd64_host_op(Op op) {
     case Op::SaveBmp:
     case Op::LoadBytes:
     case Op::LoadBmp:
+    case Op::CoReset:
+    case Op::Trap:
+    case Op::RngNew:
+    case Op::Rand:
+    case Op::Randf:
+    case Op::Dpbusd:
       return true;
     default:
       return false;
@@ -349,6 +375,10 @@ inline void arch_require(Target target, const Insn& in) {
       (in.atom->family == Family::SignedInt || in.atom->family == Family::UnsignedInt) &&
       in.atom->bits >= 1 && in.atom->bits < 32 &&
       (in.op == Op::Imm || in.op == Op::Mov || in.op == Op::Ret)) {
+    return;
+  }
+  if (target == Target::Amd64 && (in.op == Op::Pow || in.op == Op::FloorDiv) && in.atom &&
+      (in.atom->name == "i32" || in.atom->name == "i64" || in.atom->name == "f64")) {
     return;
   }
   if (in.atom && arch_supports(target, in.op, in.atom->name)) return;

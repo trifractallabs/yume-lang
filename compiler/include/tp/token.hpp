@@ -76,6 +76,10 @@ enum class TokenKind : uint16_t {
   KwStart,
   KwNamespace,
   KwInclude,
+  KwInitialize,
+  KwPause,
+  KwResume,
+  KwAwait,
   At
 };
 

@@ -472,6 +472,30 @@ fn main in[] out[i32] {
   return 1;
 }
 """),
+    ("namespace call", "result 4", """
+namespace Draw {
+  fn id in[i32 x] out[i32] { return x; }
+}
+fn main in[] out[i32] { return Draw.id in[4]; }
+"""),
+    ("template", "result 7", """
+fn id[T] in[T x] out[T] { return x; }
+fn main in[] out[i32] { return id[i32] in[7]; }
+"""),
+    ("coroutine", "result 3", """
+fn step in[] out[i32] {
+  i32 n = 1;
+  pause n;
+  n = n + 1;
+  return n;
+}
+fn main in[] out[i32] {
+  initialize step;
+  i32 a = resume step;
+  i32 b = resume step;
+  return a + b;
+}
+"""),
 ]
 
 BAD = [
@@ -510,8 +534,8 @@ fn main in[] out[i32] {
   return z;
 }
 """),
-    ("namespace", "not implemented on either host", """
-namespace Draw { }
+    ("namespace", "a namespace needs a name", """
+namespace { }
 fn main in[] out[i32] { return 0; }
 """),
     ("val", "a later store", """
@@ -538,8 +562,11 @@ fn main in[] out[i32] {
     ("nofail", "@NoFailTolerance", """
 fn main in[] out[i32] @NoFailTolerance { return 0; }
 """),
-    ("gpu", "@gpuparallel", """
-fn main in[] out[i32] @gpuparallel { return 0; }
+    ("gpu", "uniform", """
+fn main in[] out[i32] @gpuparallel {
+  if 1 == 1 { return 1; }
+  return 0;
+}
 """),
     ("reuse", "without @ismutationof", """
 object Point {
@@ -713,9 +740,9 @@ def main():
         bad += 1
         print(f"gap  symbol: {got}")
     if bad == 0:
-        print("1.2 tripar")
+        print("1.3 tripar")
     else:
-        print(f"not 1.2 tripar: {bad} gaps")
+        print(f"not 1.3 tripar: {bad} gaps")
     return 1 if bad else 0
 
 

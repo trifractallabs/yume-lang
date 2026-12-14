@@ -1,0 +1,10 @@
+fn base in[i32 x] out[i32] {
+  return x + 1;
+}
+fn alt in[i32 x] out[i32] {
+  return x + 2;
+}
+fn main in[] out[i32] {
+  i32 n = mutate in["base", "alt"];
+  return n;
+}

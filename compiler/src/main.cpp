@@ -1,6 +1,8 @@
 #include "tp/bytecode.hpp"
 #include "tp/diag.hpp"
 #include "tp/eval.hpp"
+#include "tp/mutate.hpp"
+#include "tp/flow.hpp"
 #include "tp/pointer.hpp"
 #include "tp/target.hpp"
 
@@ -36,6 +38,9 @@ int main(int argc, char** argv) {
   bool dump_tokens = false;
   bool dump_bind = false;
   bool dump_bc = false;
+  bool do_flow = false;
+  bool do_mutate = false;
+  bool do_rewrite = false;
   bool do_run = false;
   bool do_active = false;
   bool do_jit = false;
@@ -55,6 +60,12 @@ int main(int argc, char** argv) {
       dump_bind = true;
     } else if (arg == "--dump-bytecode") {
       dump_bc = true;
+    } else if (arg == "--flow") {
+      do_flow = true;
+    } else if (arg == "--mutate") {
+      do_mutate = true;
+    } else if (arg == "--rewrite") {
+      do_rewrite = true;
     } else if (arg == "--run") {
       do_run = true;
     } else if (arg == "--active") {
@@ -93,7 +104,7 @@ int main(int argc, char** argv) {
     }
   }
   if (file.empty()) {
-    std::cerr << "usage: tpcc [--dump] [--run] [--active] [--jit] [--asm out.s | --target amd64|arm64|cpp|spirv out] file.tpth_s\n";
+    std::cerr << "usage: tpcc [--dump] [--flow] [--mutate] [--rewrite] [--run] [--active] [--jit] [--asm out.s | --target amd64|arm64|cpp|spirv out] file.tpth_s\n";
     return 2;
   }
 
@@ -121,7 +132,7 @@ int main(int argc, char** argv) {
           }
           std::cout << tp::dump_pointer_kinds();
         }
-        if (dump_tokens && !dump_bind && !dump_bc && !do_run && !do_emit && !dump_types) return 0;
+        if (dump_tokens && !dump_bind && !dump_bc && !do_flow && !do_run && !do_emit && !dump_types) return 0;
         phase = Phase::Bind;
         [[fallthrough]];
       case Phase::Bind:
@@ -134,12 +145,17 @@ int main(int argc, char** argv) {
         phase = Phase::Eval;
         [[fallthrough]];
       case Phase::Eval: {
+        tp::Program before;
+        if (do_mutate) before = prog;
         tp::Evaluated ev = tp::evaluate(std::move(prog));
         prog = std::move(ev.prog);
+        if (do_mutate) tp::write_forks(before, prog, file);
+        if (do_rewrite) tp::apply_rewrites(prog, file);
         if (dump_bc) {
           std::cout << ev.report;
           std::cout << tp::dump_program(prog);
         }
+        if (do_flow) tp::write_flow(prog, file);
         phase = do_emit ? Phase::Assemble : Phase::Interpret;
         if (!do_run && !do_emit) return 0;
         [[fallthrough]];
@@ -149,7 +165,7 @@ int main(int argc, char** argv) {
           tp::Active active;
           std::string jit_log;
           bool printed = false;
-          int64_t value = tp::interpret(prog, "main", do_active ? &active : nullptr, do_jit ? &jit_log : nullptr, &printed);
+          int64_t value = tp::interpret(prog, "main", do_active ? &active : nullptr, do_jit ? &jit_log : nullptr, &printed, file);
           if (do_active) std::cout << tp::active_report(prog, active);
           if (do_jit && !jit_log.empty()) std::cout << jit_log;
           if (!printed) std::cout << "result " << value << "\n";

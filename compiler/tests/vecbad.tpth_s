@@ -1,0 +1,7 @@
+fn main in[] out[i32] @vectorize {
+  i32 s = 0;
+  do n[4] {
+    s = s + 1;
+  }
+  return s;
+}

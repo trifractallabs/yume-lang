@@ -1,0 +1,7 @@
+fn add in[i32 a] out[i32] @compeval {
+  return a;
+}
+fn main in[] out[i32] {
+  i32 n = threads in[];
+  return add in[n];
+}

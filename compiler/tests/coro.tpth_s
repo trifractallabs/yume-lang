@@ -1,0 +1,12 @@
+fn step in[] out[i32] {
+  i32 n = 1;
+  pause n;
+  n = n + 1;
+  return n;
+}
+fn main in[] out[i32] {
+  initialize step;
+  i32 a = resume step;
+  i32 b = resume step;
+  return a + b;
+}

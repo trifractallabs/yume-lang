@@ -19,6 +19,8 @@ const std::unordered_map<std::string, TokenKind>& keywords() {
       {"fork", TokenKind::KwFork}, {"finish", TokenKind::KwFinish}, {"lock", TokenKind::KwLock},
       {"unlock", TokenKind::KwUnlock}, {"hold", TokenKind::KwHold}, {"start", TokenKind::KwStart},
       {"namespace", TokenKind::KwNamespace}, {"include", TokenKind::KwInclude},
+      {"initialize", TokenKind::KwInitialize}, {"pause", TokenKind::KwPause},
+      {"resume", TokenKind::KwResume}, {"await", TokenKind::KwAwait},
   };
   return map;
 }
@@ -478,6 +480,14 @@ const char* token_name(TokenKind k) {
       return "namespace";
     case TokenKind::KwInclude:
       return "include";
+    case TokenKind::KwInitialize:
+      return "initialize";
+    case TokenKind::KwPause:
+      return "pause";
+    case TokenKind::KwResume:
+      return "resume";
+    case TokenKind::KwAwait:
+      return "await";
     case TokenKind::At:
       return "at";
   }

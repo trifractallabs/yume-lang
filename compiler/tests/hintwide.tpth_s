@@ -1,0 +1,6 @@
+fn id in[i32 x] out[i32] @jit_hint[shift_fold] {
+  return (x << 20) << 20;
+}
+fn main in[] out[i32] {
+  return id in[1];
+}

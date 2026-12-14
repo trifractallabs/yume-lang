@@ -1,6 +1,8 @@
 #include "tp/arith.hpp"
 #include "tp/bytecode.hpp"
 #include "tp/jit.hpp"
+#include "tp/mutate.hpp"
+#include "tp/vec.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -8,6 +10,7 @@
 #include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <time.h>
 #include <unordered_map>
 #include <unistd.h>
@@ -16,6 +19,15 @@
 
 namespace tp {
 namespace {
+
+extern "C" {
+struct TpRng;
+TpRng* tp_rng_new(uint64_t seed);
+TpRng* tp_rng_clone(const TpRng* src);
+int64_t tp_rand_range(TpRng* r, int64_t lo, int64_t hi, int bits);
+double tp_randf(TpRng* r);
+int32_t tp_dpbusd(uint32_t a, uint32_t b, int32_t acc);
+}
 
 uint64_t mask_bits(int bits) {
   if (bits >= 64) return ~0ull;
@@ -274,15 +286,57 @@ struct Mem {
 
   uint32_t alloc(uint32_t n) {
     if (cell.empty()) cell.push_back(0);
+    constexpr uint32_t page = 512;
     uint32_t base = static_cast<uint32_t>(cell.size());
+    uint32_t room = page - (base % page);
+    if (n > room) {
+      cell.resize(static_cast<size_t>(base) + room, 0);
+      base = static_cast<uint32_t>(cell.size());
+    }
     cell.resize(static_cast<size_t>(base) + n, 0);
     grow();
     return base;
   }
 };
 
-uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit) {
-  const BcFunc& fn = prog.fns[static_cast<size_t>(index)];
+bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
+  if (idx < 0 || static_cast<size_t>(idx) >= prog.fns.size()) return true;
+  if (seen[static_cast<size_t>(idx)]) return false;
+  seen[static_cast<size_t>(idx)] = 1;
+  const BcFunc& c = prog.fns[static_cast<size_t>(idx)];
+  if (c.cell_ptr) return true;
+  for (uint8_t f : c.flag) {
+    if (f & (kFlagStatic | kFlagMutex)) return true;
+  }
+  for (const Insn& in : c.code) {
+    if (in.op == Op::Call) {
+      if (shares_cells(prog, static_cast<int>(in.imm), seen)) return true;
+      continue;
+    }
+    if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
+        in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
+        in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate ||
+        in.op == Op::Replace || in.op == Op::CoReset) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool lane_private(const Program& prog, int idx) {
+  if (idx < 0 || static_cast<size_t>(idx) >= prog.fns.size()) return false;
+  const BcFunc& c = prog.fns[static_cast<size_t>(idx)];
+  if (c.shape.inputs.size() != 1 || !c.shape.inputs[0].atom || c.shape.inputs[0].atom->name != "i32") return false;
+  if (c.shape.outputs.size() != 1 || !c.shape.outputs[0].atom || c.shape.outputs[0].atom->name != "f64") return false;
+  std::vector<char> seen(prog.fns.size(), 0);
+  return !shares_cells(prog, idx, seen);
+}
+
+uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit,
+                const std::string& fork_src) {
+  const BcFunc& fn = (jit && index >= 0 && static_cast<size_t>(index) < jit->slot.size() && jit->slot[static_cast<size_t>(index)].body)
+                         ? *jit->slot[static_cast<size_t>(index)].body
+                         : prog.fns[static_cast<size_t>(index)];
   note_call(active, prog, caller, index);
   if (args.size() != fn.shape.inputs.size()) throw Fail("interpret", fn.shape.name + " argument count", 0, 0);
   std::vector<int> at(1, -1);
@@ -334,7 +388,7 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
            fn.slot_name[e] == fn.slot_name[s]) {
       ++e;
     }
-    std::string key = fn.shape.name + ":" + fn.slot_name[s];
+    std::string key = fn.shape.name + ":" + fn.slot_name[s] + ":" + std::to_string(s);
     bool multi = e - s > 1;
     for (uint32_t k = s; k < e; ++k) {
       mem.sticky_key[base + k] = key;
@@ -406,6 +460,19 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
     keep_mutex(abs);
   };
   auto apply_write = [&](const Insn& in) {
+    if (in.atom && vec_name(in.atom->name)) {
+      int n = vec_lanes(in.atom->name);
+      Atom elem;
+      elem.name = in.atom->name == "i32x8" ? "i32" : in.atom->name == "i64x4" ? "i64" : "f64";
+      elem.family = elem.name == "f64" ? Family::Float : Family::SignedInt;
+      elem.bits = elem.name == "i32" ? 32 : 64;
+      for (int i = 0; i < n; ++i) {
+        at_slot(in.dst + static_cast<uint32_t>(i)) =
+            apply(in.op, elem, at_slot(in.lhs + static_cast<uint32_t>(i)), at_slot(in.rhs + static_cast<uint32_t>(i)), "interpret");
+        note_slot(in.dst + static_cast<uint32_t>(i), in.line);
+      }
+      return;
+    }
     const Atom* numeric = in.src ? in.src : in.atom;
     try {
       at_slot(in.dst) = apply(in.op, *numeric, at_slot(in.lhs), in.op == Op::BitNot || in.op == Op::Not || in.op == Op::Neg ? 0 : at_slot(in.rhs), "interpret");
@@ -465,6 +532,42 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         at_slot(in.dst) = host_freemem();
         note_slot(in.dst, in.line);
         break;
+      case Op::Mutate:
+        at_slot(in.dst) = static_cast<uint64_t>(fork_live(prog, in.lhs, in.rhs, fork_src));
+        note_slot(in.dst, in.line);
+        break;
+      case Op::Replace: {
+        int parent = static_cast<int>(in.lhs);
+        int child = static_cast<int>(in.rhs);
+        if (!jit || parent < 0 || child < 0 || static_cast<size_t>(parent) >= prog.fns.size() ||
+            static_cast<size_t>(child) >= prog.fns.size()) {
+          throw Fail("interpret", "replace wants an inlined function", in.line, 0);
+        }
+        const BcFunc& dst = prog.fns[static_cast<size_t>(parent)];
+        const BcFunc& src = prog.fns[static_cast<size_t>(child)];
+        auto same = [](const std::vector<VarShape>& a, const std::vector<VarShape>& b) {
+          if (a.size() != b.size()) return false;
+          for (size_t i = 0; i < a.size(); ++i) {
+            if (!a[i].atom || !b[i].atom || a[i].atom->name != b[i].atom->name) return false;
+          }
+          return true;
+        };
+        if (!same(dst.shape.inputs, src.shape.inputs) || !same(dst.shape.outputs, src.shape.outputs)) {
+          throw Fail("interpret", "replace wants the same shape", in.line, 0);
+        }
+        jit_hook(*jit, parent);
+        std::vector<uint64_t> probe(src.shape.inputs.size(), 0);
+        uint64_t oracle = run_fn(prog, child, probe, index, active, mem, jit, fork_src);
+        BcFunc body = src;
+        body.shape.name = dst.shape.name;
+        body.shape.inputs = dst.shape.inputs;
+        body.shape.outputs = dst.shape.outputs;
+        body.shape.mutators = dst.shape.mutators;
+        bool ok = jit_swap(*jit, parent, std::move(body), probe, oracle);
+        at_slot(in.dst) = ok ? 1 : 0;
+        note_slot(in.dst, in.line);
+        break;
+      }
       case Op::Addr:
         at_slot(in.dst) = static_cast<uint64_t>(base) + in.lhs;
         note_slot(in.dst, in.line);
@@ -493,6 +596,7 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         call_args.reserve(in.args.size());
         for (uint32_t arg : in.args) call_args.push_back(at_slot(arg));
         int callee = static_cast<int>(in.imm);
+        if (jit && jit_held(*jit, callee)) throw Fail("interpret", "jit replace is not ready", in.line, 0);
         uint64_t got = 0;
         if (jit && jit_native(*jit, prog, callee, call_args, got)) {
           note_call(active, prog, index, callee);
@@ -500,7 +604,7 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
           timespec ts{};
           clock_gettime(CLOCK_MONOTONIC, &ts);
           int64_t t0 = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
-          got = run_fn(prog, callee, call_args, index, active, mem, jit);
+          got = run_fn(prog, callee, call_args, index, active, mem, jit, fork_src);
           clock_gettime(CLOCK_MONOTONIC, &ts);
           int64_t t1 = static_cast<int64_t>(ts.tv_sec) * 1000000 + ts.tv_nsec / 1000;
           if (jit && callee >= 0 && static_cast<size_t>(callee) < jit->slot.size()) {
@@ -551,7 +655,8 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         note_slot(in.dst, in.line);
         break;
       case Op::StaticInit: {
-        std::string key = fn.shape.name + ":" + (in.dst < fn.slot_name.size() ? fn.slot_name[in.dst] : "");
+        std::string key = fn.shape.name + ":" + (in.dst < fn.slot_name.size() ? fn.slot_name[in.dst] : "") + ":" +
+                          std::to_string(in.dst);
         uint32_t run = 1;
         while (in.dst + run < fn.nslots && in.dst + run < fn.flag.size() && in.dst + run < fn.slot_name.size() &&
                (fn.flag[in.dst + run] & kFlagStatic) && fn.slot_name[in.dst + run] == fn.slot_name[in.dst]) {
@@ -566,6 +671,11 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
             }
             ip = static_cast<size_t>(at.at(in.lhs));
             continue;
+          }
+        } else if (in.imm == 2) {
+          auto hit = mem.sticky.find(key);
+          if (hit != mem.sticky.end() && hit->second.size() == run) {
+            for (uint32_t i = 0; i < run; ++i) hit->second[i] = mem.cell[base + in.dst + i];
           }
         } else {
           auto& vec = mem.sticky[key];
@@ -585,14 +695,46 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         auto hit = mem.forks.find(static_cast<uint32_t>(in.imm));
         uint64_t count = hit == mem.forks.end() ? 0 : hit->second.first;
         const std::vector<uint64_t> extra = hit == mem.forks.end() ? std::vector<uint64_t>{} : hit->second.second;
-        double sum = 0;
-        for (uint64_t lane = 0; lane < count; ++lane) {
+        if (count < 1 || count > 64) throw Fail("interpret", "lane count is outside 1 .. 64", in.line, 0);
+        std::vector<uint64_t> got(static_cast<size_t>(count), 0);
+        std::vector<std::string> errs(static_cast<size_t>(count));
+        bool parallel = lane_private(prog, static_cast<int>(in.imm));
+        auto one = [&](uint64_t lane, Mem& local, Active* act, Jit* j) {
           std::vector<uint64_t> call_args;
           call_args.push_back(lane);
           call_args.insert(call_args.end(), extra.begin(), extra.end());
-          uint64_t got = run_fn(prog, static_cast<int>(in.imm), call_args, index, active, mem, jit);
+          return run_fn(prog, static_cast<int>(in.imm), call_args, index, act, local, j, fork_src);
+        };
+        if (parallel && count > 1) {
+          std::vector<std::thread> ts;
+          ts.reserve(static_cast<size_t>(count));
+          for (uint64_t lane = 0; lane < count; ++lane) {
+            ts.emplace_back([&, lane]() {
+              try {
+                Mem local;
+                got[lane] = one(lane, local, nullptr, nullptr);
+              } catch (const Fail& err) {
+                errs[lane] = err.what();
+              }
+            });
+          }
+          for (std::thread& t : ts) t.join();
+        } else {
+          for (uint64_t lane = 0; lane < count; ++lane) {
+            try {
+              got[lane] = one(lane, mem, active, jit);
+            } catch (const Fail& err) {
+              errs[lane] = err.what();
+            }
+          }
+        }
+        for (uint64_t lane = 0; lane < count; ++lane) {
+          if (!errs[lane].empty()) throw Fail("interpret", errs[lane], in.line, 0);
+        }
+        double sum = 0;
+        for (uint64_t lane = 0; lane < count; ++lane) {
           double d = 0;
-          std::memcpy(&d, &got, 8);
+          std::memcpy(&d, &got[lane], 8);
           sum += d;
         }
         uint64_t bits = 0;
@@ -695,7 +837,58 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         break;
       }
       case Op::Trap:
-        throw Fail("interpret", "require failed", in.line, 0);
+        if (in.note == "onfail") {
+          ip = static_cast<size_t>(at.at(in.imm));
+          continue;
+        }
+        throw Fail("interpret", in.note.empty() ? "require failed" : in.note, in.line, 0);
+      case Op::RngNew: {
+        TpRng* made = nullptr;
+        if (in.imm == 1) made = tp_rng_clone(reinterpret_cast<TpRng*>(at_slot(in.lhs)));
+        else made = tp_rng_new(at_slot(in.lhs));
+        if (!made) throw Fail("interpret", "rng failed", in.line, 0);
+        at_slot(in.dst) = reinterpret_cast<uint64_t>(made);
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::Rand: {
+        TpRng* eng = reinterpret_cast<TpRng*>(at_slot(in.lhs));
+        int64_t lo = static_cast<int64_t>(at_slot(in.rhs));
+        int64_t hi = in.args.empty() ? lo : static_cast<int64_t>(at_slot(in.args[0]));
+        if (in.atom && in.atom->family == Family::SignedInt && in.atom->bits < 64) {
+          lo = static_cast<int32_t>(lo);
+          hi = static_cast<int32_t>(hi);
+        }
+        if (lo > hi) throw Fail("interpret", "rand range", in.line, 0);
+        int bits = in.atom ? in.atom->bits : 32;
+        at_slot(in.dst) = static_cast<uint64_t>(tp_rand_range(eng, lo, hi, bits));
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::Randf: {
+        double d = tp_randf(reinterpret_cast<TpRng*>(at_slot(in.lhs)));
+        uint64_t bits = 0;
+        std::memcpy(&bits, &d, 8);
+        at_slot(in.dst) = bits;
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::Dpbusd: {
+        uint32_t a = static_cast<uint32_t>(at_slot(in.lhs));
+        uint32_t b = static_cast<uint32_t>(at_slot(in.rhs));
+        int32_t acc = static_cast<int32_t>(at_slot(in.args[0]));
+        at_slot(in.dst) = static_cast<uint32_t>(tp_dpbusd(a, b, acc));
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::CoReset: {
+        std::string prefix = in.note + ":";
+        for (auto it = mem.sticky.begin(); it != mem.sticky.end();) {
+          if (it->first.compare(0, prefix.size(), prefix) == 0) it = mem.sticky.erase(it);
+          else ++it;
+        }
+        break;
+      }
       default:
         apply_write(in);
         break;
@@ -708,7 +901,8 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
 
 }  // namespace
 
-int64_t interpret(const Program& prog, const std::string& entry, Active* active, std::string* jit_log, bool* printed) {
+int64_t interpret(const Program& prog, const std::string& entry, Active* active, std::string* jit_log, bool* printed,
+                  const std::string& fork_src) {
   int index = find_fn(prog, entry);
   if (index < 0) throw Fail("interpret", "no function '" + entry + "'", 0, 0);
   const BcFunc& fn = prog.fns[static_cast<size_t>(index)];
@@ -723,10 +917,23 @@ int64_t interpret(const Program& prog, const std::string& entry, Active* active,
   mem.printed = printed;
   Jit jit;
   jit_prepare(jit, prog);
-  uint64_t bits = run_fn(prog, index, {}, -1, active, mem, &jit);
+  uint64_t bits = run_fn(prog, index, {}, -1, active, mem, &jit, fork_src);
   if (jit_log && jit.any) *jit_log = jit_report(prog, jit);
   if (fn.shape.outputs.empty()) return 0;
   return signed_result(bits, *fn.shape.outputs[0].atom);
+}
+
+int64_t call_value(const Program& prog, uint32_t fn, const std::vector<uint64_t>& args) {
+  if (fn >= prog.fns.size()) throw Fail("interpret", "no such function", 0, 0);
+  const BcFunc& body = prog.fns[fn];
+  if (body.shape.outputs.size() != 1 || !body.shape.outputs[0].atom) {
+    throw Fail("interpret", "rewrite wants one result", 0, 0);
+  }
+  Mem mem;
+  Jit jit;
+  jit_prepare(jit, prog);
+  uint64_t bits = run_fn(prog, static_cast<int>(fn), args, -1, nullptr, mem, &jit, "");
+  return signed_result(bits, *body.shape.outputs[0].atom);
 }
 
 std::string active_report(const Program& prog, const Active& active) {

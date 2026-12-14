@@ -1,0 +1,8 @@
+fn main in[] out[i32] @jit_hint[induct] {
+  i32 s = 0;
+  do n[4] {
+    if i < 2 { s = s + 1; }
+    s = s + i * 7;
+  }
+  return s;
+}

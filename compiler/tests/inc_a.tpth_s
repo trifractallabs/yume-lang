@@ -1,0 +1,3 @@
+fn plus in[i32 x] out[i32] {
+  return x + 1;
+}

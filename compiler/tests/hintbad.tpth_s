@@ -1,0 +1,3 @@
+fn main in[] out[i32] @jit_hint[fma] {
+  return 1;
+}

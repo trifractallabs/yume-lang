@@ -1,0 +1,6 @@
+fn add in[i32 a, i32 b] out[i32] @compeval {
+  return a + b;
+}
+fn main in[] out[i32] {
+  return add in[2, 3];
+}

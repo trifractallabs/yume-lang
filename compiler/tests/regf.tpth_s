@@ -1,0 +1,17 @@
+fn horner in[f64 x] out[f64] {
+  f64 y = 8.0;
+  y = 7.0 + x * y;
+  y = 6.0 + x * y;
+  y = 5.0 + x * y;
+  y = 4.0 + x * y;
+  y = 3.0 + x * y;
+  y = 2.0 + x * y;
+  y = 1.0 + x * y;
+  return y;
+}
+
+fn main in[] out[i32] {
+  f64 y = horner in[1.0];
+  if y == 36.0 { return 36; }
+  return 0;
+}

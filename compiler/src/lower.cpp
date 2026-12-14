@@ -1,7 +1,10 @@
 #include "tp/arch.hpp"
 #include "tp/bytecode.hpp"
+#include "tp/vec.hpp"
 
 #include <cstring>
+#include <iostream>
+#include <string>
 #include <unordered_map>
 
 namespace tp {
@@ -261,22 +264,46 @@ void tally_loops(const std::vector<Stmt>& body, int& inc_n, int& forward_n) {
 
 void require_returns(const BcFunc& fn);
 
+bool stmt_pauses(const std::vector<Stmt>& body) {
+  for (const Stmt& st : body) {
+    if (st.kind == StmtKind::Pause) return true;
+    if (st.kind == StmtKind::If || st.kind == StmtKind::Loop || st.kind == StmtKind::Hold || st.kind == StmtKind::Time ||
+        st.kind == StmtKind::Do || st.kind == StmtKind::Defer || st.kind == StmtKind::OnFail || st.kind == StmtKind::FailDefer) {
+      if (stmt_pauses(st.yes) || stmt_pauses(st.no)) return true;
+    }
+  }
+  return false;
+}
+
 struct Lowerer {
   const Unit* unit = nullptr;
   BcFunc fn;
   std::unordered_map<std::string, uint32_t> slots;
   const std::unordered_map<std::string, uint32_t>* fn_of = nullptr;
   uint32_t nlab = 0;
+  int span_n = 0;
+  int cur_span = 0;
   struct LoopFrame {
     uint32_t exit = 0;
     std::string name;
     uint32_t next = 0;
   };
   std::vector<LoopFrame> loops;
+  bool coro = false;
+  bool vec_all = false;
+  int vec_dos = 0;
+  std::vector<const std::vector<Stmt>*> defers;
+  std::vector<const std::vector<Stmt>*> fails;
+  /* Slots whose initializer is guarded by StaticInit imm 0. A pause must not
+     publish those slots before that initializer has run. */
+  std::vector<char> co_guarded;
 
   uint32_t lab() { return nlab++; }
 
-  void put(Insn in) { fn.code.push_back(std::move(in)); }
+  void put(Insn in) {
+    in.span = cur_span;
+    fn.code.push_back(std::move(in));
+  }
 
   void mark(uint32_t id) {
     Insn in;
@@ -305,10 +332,17 @@ struct Lowerer {
     uint32_t id = fn.nslots++;
     fn.slot_name.push_back(name);
     fn.flag.push_back(0);
+    fn.slot_mark.push_back(0);
     return id;
   }
 
   void track(uint32_t slot, uint8_t flags) { fn.flag[slot] = flags; }
+
+  void mark_slot(uint32_t slot, const std::vector<Mutator>& ms) {
+    uint16_t bits = 0;
+    for (Mutator m : ms) bits = static_cast<uint16_t>(bits | (uint16_t{1} << static_cast<unsigned>(m)));
+    fn.slot_mark[slot] = bits;
+  }
 
   static bool hasm(const VarShape& v, Mutator m) {
     for (Mutator x : v.mutators)
@@ -598,6 +632,30 @@ struct Lowerer {
           store_value(*e.lhs, val, e.line);
           return val;
         }
+        if (e.atom && vec_name(e.atom->name)) {
+          if (!host_has_avx()) throw Fail("bytecode", "this cpu has no avx", e.line, e.col);
+          int n = vec_lanes(e.atom->name);
+          auto base_of = [&](const Expr& x) -> uint32_t {
+            if (x.kind == ExprKind::Name) return local(x.name);
+            return emit_expr(x);
+          };
+          uint32_t lhs = base_of(*e.lhs);
+          uint32_t rhs = base_of(*e.rhs);
+          uint32_t dst = fresh("vec");
+          for (int i = 1; i < n; ++i) fresh("vec");
+          Insn in;
+          in.atom = e.atom;
+          in.dst = dst;
+          in.lhs = lhs;
+          in.rhs = rhs;
+          in.line = e.line;
+          if (e.op == "+") in.op = Op::Add;
+          else if (e.op == "-") in.op = Op::Sub;
+          else if (e.op == "*") in.op = Op::Mul;
+          else throw Fail("bytecode", "no opcode for " + e.op, e.line, e.col);
+          put(in);
+          return dst;
+        }
         if (e.op == "$=" || e.op == "!$=") {
           emit_expr(*e.lhs);
           emit_expr(*e.rhs);
@@ -745,12 +803,139 @@ struct Lowerer {
           return imm_bits(unit->atom_i32, 0, e.line);
         }
         if (e.name == "min" || e.name == "max" || e.name == "clamp" || e.name == "abs" || e.name == "swap") return emit_builtin(e);
+        if (e.name == "rng" || e.name == "rand" || e.name == "randf" || e.name == "dpbusd" || e.name == "formatconvert") {
+          if (e.name == "formatconvert") {
+            if (e.args.empty() || !e.args[0] || e.args[0]->kind != ExprKind::Name) {
+              throw Fail("bytecode", "formatconvert wants an object", e.line, e.col);
+            }
+            uint32_t src = local(e.args[0]->name);
+            int n = static_cast<int>(e.bits);
+            if (n < 1) n = 1;
+            uint32_t dst = fresh("cvt");
+            for (int i = 1; i < n; ++i) fresh("cvt");
+            std::vector<int> offs;
+            std::string map = e.op;
+            size_t p = 0;
+            while (p < map.size()) {
+              size_t c = map.find(',', p);
+              if (c == std::string::npos) c = map.size();
+              offs.push_back(std::stoi(map.substr(p, c - p)));
+              p = c + (c < map.size() ? 1 : 0);
+              if (c >= map.size()) break;
+            }
+            for (int i = 0; i < n; ++i) {
+              int off = i < static_cast<int>(offs.size()) ? offs[i] : -1;
+              if (off < 0) {
+                Insn z;
+                z.op = Op::Imm;
+                z.atom = unit->atom_i64;
+                z.dst = dst + static_cast<uint32_t>(i);
+                z.imm = 0;
+                z.line = e.line;
+                put(z);
+              } else {
+                Insn mv;
+                mv.op = Op::Mov;
+                mv.atom = unit->atom_i64;
+                mv.dst = dst + static_cast<uint32_t>(i);
+                mv.lhs = src + static_cast<uint32_t>(off);
+                mv.line = e.line;
+                put(mv);
+              }
+            }
+            return dst;
+          }
+          if (e.name == "dpbusd" && !host_has_vnni()) throw Fail("bytecode", "this cpu has no vnni", e.line, e.col);
+          uint32_t a0 = emit_expr(*e.args[0]);
+          uint32_t dst = fresh(e.name);
+          Insn in;
+          in.atom = e.atom;
+          in.dst = dst;
+          in.lhs = a0;
+          in.line = e.line;
+          if (e.name == "rng") {
+            in.op = Op::RngNew;
+            in.imm = 0;
+          } else if (e.name == "randf") {
+            in.op = Op::Randf;
+          } else if (e.name == "rand") {
+            in.op = Op::Rand;
+            in.rhs = emit_expr(*e.args[1]);
+            in.args.push_back(emit_expr(*e.args[2]));
+          } else {
+            in.op = Op::Dpbusd;
+            in.rhs = emit_expr(*e.args[1]);
+            in.args.push_back(emit_expr(*e.args[2]));
+          }
+          put(in);
+          return dst;
+        }
         if (e.name == "threads" || e.name == "freemem") {
           uint32_t dst = fresh(e.name);
           Insn in;
           in.op = e.name == "threads" ? Op::Threads : Op::Freemem;
           in.atom = e.atom;
           in.dst = dst;
+          in.line = e.line;
+          put(in);
+          return dst;
+        }
+        if (e.name == "mutate") {
+          if (!fn_of) throw Fail("bytecode", "no function table", e.line, e.col);
+          auto cut = e.op.find('\n');
+          std::string parent = e.op.substr(0, cut);
+          std::string child = cut == std::string::npos ? "" : e.op.substr(cut + 1);
+          auto a = fn_of->find(parent);
+          auto b = fn_of->find(child);
+          if (a == fn_of->end()) throw Fail("bytecode", "'" + parent + "' is not declared", e.line, e.col);
+          if (b == fn_of->end()) throw Fail("bytecode", "'" + child + "' is not declared", e.line, e.col);
+          uint32_t dst = fresh("mutate");
+          Insn in;
+          in.op = Op::Mutate;
+          in.atom = unit->atom_i32;
+          in.dst = dst;
+          in.lhs = a->second;
+          in.rhs = b->second;
+          in.line = e.line;
+          put(in);
+          return dst;
+        }
+        if (e.name == "replace") {
+          if (!fn_of) throw Fail("bytecode", "no function table", e.line, e.col);
+          auto cut = e.op.find('\n');
+          std::string parent = e.op.substr(0, cut);
+          std::string child = cut == std::string::npos ? "" : e.op.substr(cut + 1);
+          auto a = fn_of->find(parent);
+          auto b = fn_of->find(child);
+          if (a == fn_of->end()) throw Fail("bytecode", "'" + parent + "' is not declared", e.line, e.col);
+          if (b == fn_of->end()) throw Fail("bytecode", "'" + child + "' is not declared", e.line, e.col);
+          const Function* live = nullptr;
+          const Function* next = nullptr;
+          for (const Function& f : unit->fns) {
+            if (f.shape.name == parent) live = &f;
+            if (f.shape.name == child) next = &f;
+          }
+          auto same = [](const std::vector<VarShape>& x, const std::vector<VarShape>& y) {
+            if (x.size() != y.size()) return false;
+            for (size_t i = 0; i < x.size(); ++i) {
+              if (!x[i].atom || !y[i].atom || x[i].atom->name != y[i].atom->name) return false;
+            }
+            return true;
+          };
+          if (!live || !next || !same(live->shape.inputs, next->shape.inputs) || !same(live->shape.outputs, next->shape.outputs)) {
+            throw Fail("bytecode", "replace wants the same shape", e.line, e.col);
+          }
+          bool inlined = false;
+          for (Mutator m : live->shape.mutators)
+            if (m == Mutator::Inlined) inlined = true;
+          if (!inlined) throw Fail("bytecode", "replace wants an inlined function", e.line, e.col);
+          uint32_t dst = fresh("replace");
+          Insn in;
+          in.op = Op::Replace;
+          in.atom = unit->atom_i32;
+          in.dst = dst;
+          in.lhs = a->second;
+          in.rhs = b->second;
           in.line = e.line;
           put(in);
           return dst;
@@ -906,8 +1091,87 @@ struct Lowerer {
     return dst;
   }
 
+  void warn_vec(int line) {
+    std::cerr << "warn: cannot vectorize this\n";
+    if (line) std::cerr << "at: line " << line << "\n";
+  }
+
+  /* A counted map c[i] = a[i] ±* b[i]. Both hosts see one vector op per
+     chunk, so the result matches. Anything else stays a scalar do. */
+  bool try_vector_do(const Stmt& st) {
+    if (!st.no.empty() || st.yes.size() != 1) return false;
+    const Stmt& as = st.yes[0];
+    if (as.kind != StmtKind::Assign || !as.other || !as.expr) return false;
+    const Expr& dst = *as.other;
+    const Expr& val = *as.expr;
+    if (dst.kind != ExprKind::Index || !dst.lhs || dst.lhs->kind != ExprKind::Name) return false;
+    if (!dst.rhs || dst.rhs->kind != ExprKind::Name || dst.rhs->name != "i") return false;
+    if (!dst.atom || (dst.atom->name != "i32" && dst.atom->name != "f64")) return false;
+    if (val.kind != ExprKind::Bin || (val.op != "+" && val.op != "-" && val.op != "*")) return false;
+    if (!val.atom || val.atom != dst.atom) return false;
+    auto side = [&](const Expr* e, std::string& name) {
+      if (!e || e->kind != ExprKind::Index || !e->lhs || e->lhs->kind != ExprKind::Name) return false;
+      if (!e->rhs || e->rhs->kind != ExprKind::Name || e->rhs->name != "i") return false;
+      if (e->atom != dst.atom) return false;
+      name = e->lhs->name;
+      return true;
+    };
+    std::string ln;
+    std::string rn;
+    if (!side(val.lhs.get(), ln) || !side(val.rhs.get(), rn)) return false;
+    if (!st.expr || st.expr->kind != ExprKind::Imm || st.expr->is_float) return false;
+    if (!host_has_avx()) return false;
+    bool is_f = dst.atom->name == "f64";
+    const Atom* vatom = is_f ? unit->atom_f64x4 : unit->atom_i32x8;
+    if (!vatom) return false;
+    int lanes = is_f ? 4 : 8;
+    uint64_t n = st.expr->bits;
+    if (n < static_cast<uint64_t>(lanes)) return false;
+    auto span_of = [&](const std::string& name, uint32_t& base) {
+      base = local(name);
+      uint32_t k = 1;
+      while (base + k < fn.slot_name.size() && base + k < fn.nslots && fn.slot_name[base + k] == name) ++k;
+      return k;
+    };
+    uint32_t db = 0;
+    uint32_t lb = 0;
+    uint32_t rb = 0;
+    uint32_t dn = span_of(dst.lhs->name, db);
+    uint32_t lspan = span_of(ln, lb);
+    uint32_t rspan = span_of(rn, rb);
+    if (dn < n || lspan < n || rspan < n) return false;
+    auto hit = [](uint32_t a, uint32_t b, uint64_t len) { return a < b + len && b < a + len; };
+    if (hit(db, lb, n) || hit(db, rb, n)) return false;
+    Op op = val.op == "+" ? Op::Add : val.op == "-" ? Op::Sub : Op::Mul;
+    uint64_t chunks = n / static_cast<uint64_t>(lanes);
+    uint64_t tail = n % static_cast<uint64_t>(lanes);
+    for (uint64_t c = 0; c < chunks; ++c) {
+      Insn in;
+      in.op = op;
+      in.atom = vatom;
+      in.dst = db + static_cast<uint32_t>(c) * static_cast<uint32_t>(lanes);
+      in.lhs = lb + static_cast<uint32_t>(c) * static_cast<uint32_t>(lanes);
+      in.rhs = rb + static_cast<uint32_t>(c) * static_cast<uint32_t>(lanes);
+      in.line = st.line;
+      put(in);
+    }
+    for (uint64_t i = n - tail; i < n; ++i) {
+      Insn in;
+      in.op = op;
+      in.atom = dst.atom;
+      in.src = dst.atom;
+      in.dst = db + static_cast<uint32_t>(i);
+      in.lhs = lb + static_cast<uint32_t>(i);
+      in.rhs = rb + static_cast<uint32_t>(i);
+      in.line = st.line;
+      put(in);
+    }
+    return true;
+  }
+
   void emit_stmts(const std::vector<Stmt>& body) {
     for (const Stmt& st : body) {
+      cur_span = ++span_n;
       switch (st.kind) {
         case StmtKind::Decl: {
           int n = st.var.length > 0 ? st.var.length : 1;
@@ -917,15 +1181,22 @@ struct Lowerer {
           uint8_t flags = kFlagTracked;
           if (scalar) {
             if (hasm(st.var, Mutator::Ephemeral)) flags |= kFlagEphemeral;
-            if (sticky) flags |= kFlagStatic;
+            if (sticky || coro) flags |= kFlagStatic;
             if (hasm(st.var, Mutator::Mutex)) flags |= kFlagMutex;
+          } else if (coro) {
+            throw Fail("bytecode", "a coroutine local is a scalar", st.line, st.col);
           } else if (!object && st.var.length > 0 && sticky) {
             flags |= kFlagStatic;
           }
           uint32_t base = fresh(st.var.name);
           slots[st.var.name] = base;
           track(base, flags);
-          for (int i = 1; i < n; ++i) track(fresh(st.var.name), flags);
+          mark_slot(base, st.var.mutators);
+          for (int i = 1; i < n; ++i) {
+            uint32_t extra = fresh(st.var.name);
+            track(extra, flags);
+            mark_slot(extra, st.var.mutators);
+          }
           uint32_t skip = 0;
           if (flags & kFlagStatic) {
             skip = lab();
@@ -952,6 +1223,30 @@ struct Lowerer {
               uint32_t val = i < static_cast<int>(st.list.size()) ? emit_expr(*st.list[static_cast<size_t>(i)]) : imm_bits(st.var.atom, 0, st.line);
               mov_at(base + static_cast<uint32_t>(i), val);
             }
+          } else if (st.expr && st.expr->kind == ExprKind::Call && st.expr->name == "formatconvert") {
+            uint32_t v = emit_expr(*st.expr);
+            for (int i = 0; i < n; ++i) {
+              Insn mv;
+              mv.op = Op::Mov;
+              mv.atom = unit->atom_i64;
+              mv.dst = base + static_cast<uint32_t>(i);
+              mv.lhs = v + static_cast<uint32_t>(i);
+              mv.line = st.line;
+              put(mv);
+            }
+          } else if (st.expr && st.var.atom && vec_name(st.var.atom->name)) {
+            uint32_t v = emit_expr(*st.expr);
+            for (int i = 0; i < n; ++i) mov_at(base + static_cast<uint32_t>(i), v + static_cast<uint32_t>(i));
+          } else if (st.expr && st.var.atom && st.var.atom->name == "rng" && st.expr->kind == ExprKind::Name) {
+            uint32_t v = emit_expr(*st.expr);
+            Insn cl;
+            cl.op = Op::RngNew;
+            cl.imm = 1;
+            cl.atom = st.var.atom;
+            cl.dst = base;
+            cl.lhs = v;
+            cl.line = st.line;
+            put(cl);
           } else if (st.expr) {
             mov_at(base, emit_expr(*st.expr));
           } else if (!object && st.var.length > 0) {
@@ -975,6 +1270,18 @@ struct Lowerer {
           break;
         }
         case StmtKind::Assign: {
+          if (!st.other && st.var.atom && st.var.atom->name == "rng") {
+            uint32_t val = emit_expr(*st.expr);
+            Insn cl;
+            cl.op = Op::RngNew;
+            cl.imm = 1;
+            cl.atom = st.var.atom;
+            cl.dst = local(st.var.name);
+            cl.lhs = val;
+            cl.line = st.line;
+            put(cl);
+            break;
+          }
           uint32_t val = emit_expr(*st.expr);
           if (st.other) {
             store_value(*st.other, val, st.line);
@@ -990,6 +1297,10 @@ struct Lowerer {
           break;
         }
         case StmtKind::Return: {
+          auto pending = defers;
+          defers.clear();
+          for (size_t i = pending.size(); i-- > 0;) emit_stmts(*pending[i]);
+          defers = std::move(pending);
           if (!st.expr) {
             Insn in;
             in.op = Op::Ret;
@@ -1014,6 +1325,8 @@ struct Lowerer {
           if (!st.expr || st.expr->atom->name != "bool") {
             throw Fail("bytecode", "if requires a bool", st.line, st.col);
           }
+          size_t dmark = defers.size();
+          size_t fmark = fails.size();
           RangePat pat;
           uint32_t other = lab();
           uint32_t end = lab();
@@ -1036,9 +1349,13 @@ struct Lowerer {
           mark(other);
           emit_stmts(st.no);
           mark(end);
+          defers.resize(dmark);
+          fails.resize(fmark);
           break;
         }
         case StmtKind::Loop: {
+          size_t dmark = defers.size();
+          size_t fmark = fails.size();
           uint32_t head = lab();
           uint32_t exit = lab();
           loops.push_back({exit, st.label, head});
@@ -1047,6 +1364,8 @@ struct Lowerer {
           jump(head);
           mark(exit);
           loops.pop_back();
+          defers.resize(dmark);
+          fails.resize(fmark);
           break;
         }
         case StmtKind::Leave: {
@@ -1071,6 +1390,30 @@ struct Lowerer {
           jump(loops.back().next);
           break;
         }
+        case StmtKind::Pause: {
+          uint32_t val = emit_expr(*st.expr);
+          Insn in;
+          in.op = Op::Pause;
+          in.lhs = val;
+          in.atom = st.expr->atom;
+          in.dst = 0xffffffffu;
+          in.line = st.line;
+          put(in);
+          break;
+        }
+        case StmtKind::Init: {
+          if (!fn_of) throw Fail("bytecode", "no function table", st.line, st.col);
+          auto found = fn_of->find(st.label);
+          if (found == fn_of->end()) throw Fail("bytecode", "'" + st.label + "' is not declared", st.line, st.col);
+          Insn in;
+          in.op = Op::CoReset;
+          in.imm = found->second;
+          in.note = st.label;
+          in.dst = 0xffffffffu;
+          in.line = st.line;
+          put(in);
+          break;
+        }
         case StmtKind::Store: {
           uint32_t ptr = emit_expr(*st.expr);
           uint32_t val = emit_expr(*st.other);
@@ -1089,11 +1432,14 @@ struct Lowerer {
           emit_expr(*st.expr);
           break;
         case StmtKind::Do: {
+          ++vec_dos;
+          if ((st.vectorize || vec_all) && try_vector_do(st)) break;
+          if (st.vectorize || vec_all) warn_vec(st.line);
           bool had_i = slots.count("i") != 0;
           uint32_t prev_i = had_i ? slots["i"] : 0;
           uint32_t idx = fresh("i");
           slots["i"] = idx;
-          track(idx, kFlagTracked);
+          track(idx, static_cast<uint8_t>(kFlagTracked | (coro ? kFlagStatic : 0)));
           Insn zero;
           zero.op = Op::Imm;
           zero.atom = unit->atom_i32;
@@ -1195,6 +1541,26 @@ struct Lowerer {
         }
         case StmtKind::Finish:
           break;
+        case StmtKind::Defer:
+          defers.push_back(&st.yes);
+          break;
+        case StmtKind::FailDefer:
+          fails.push_back(&st.yes);
+          break;
+        case StmtKind::OnFail: {
+          uint32_t skip = lab();
+          jump(skip);
+          fn.onfail_lab = static_cast<int>(lab());
+          mark(static_cast<uint32_t>(fn.onfail_lab));
+          auto saved = defers;
+          defers.clear();
+          auto pending = fails;
+          for (size_t i = pending.size(); i-- > 0;) emit_stmts(*pending[i]);
+          emit_stmts(st.yes);
+          defers = std::move(saved);
+          mark(skip);
+          break;
+        }
         case StmtKind::Time: {
           uint32_t t0 = fresh("t0");
           Insn c0;
@@ -1234,9 +1600,262 @@ struct Lowerer {
     }
   }
 
+  void save_groups(std::vector<Insn>& into, int line) {
+    for (uint32_t s = 0; s < fn.nslots;) {
+      uint8_t f = s < fn.flag.size() ? fn.flag[s] : 0;
+      if ((f & kFlagStatic) == 0) {
+        ++s;
+        continue;
+      }
+      uint32_t e = s + 1;
+      const std::string name = s < fn.slot_name.size() ? fn.slot_name[s] : std::string();
+      while (e < fn.nslots && e < fn.flag.size() && (fn.flag[e] & kFlagStatic) && e < fn.slot_name.size() &&
+             fn.slot_name[e] == name) {
+        ++e;
+      }
+      Insn sav;
+      sav.op = Op::StaticInit;
+      sav.dst = s;
+      /* imm 1 publishes the cell. imm 2 updates it only when the initializer
+         already published it, so a later local still runs. */
+      sav.imm = (s < co_guarded.size() && co_guarded[s]) ? 2 : 1;
+      sav.atom = unit->atom_i32;
+      sav.line = line;
+      into.push_back(sav);
+      s = e;
+    }
+  }
+
+  void set_state(std::vector<Insn>& into, uint32_t state, uint64_t value, int line) {
+    uint32_t imm = fresh("imm");
+    Insn lit;
+    lit.op = Op::Imm;
+    lit.atom = unit->atom_i32;
+    lit.dst = imm;
+    lit.imm = value;
+    lit.line = line;
+    into.push_back(lit);
+    Insn mv;
+    mv.op = Op::Mov;
+    mv.atom = unit->atom_i32;
+    mv.dst = state;
+    mv.lhs = imm;
+    mv.line = line;
+    into.push_back(mv);
+  }
+
+  /* One frame. Locals are static, so they survive the return that implements
+     pause. A call inside the body runs to its own return. It does not suspend
+     this frame. */
+  void lower_coroutine() {
+    bool any = false;
+    size_t pauses = 0;
+    for (const Insn& in : fn.code) {
+      if (in.op == Op::Pause) {
+        any = true;
+        ++pauses;
+      }
+    }
+    if (!any) return;
+    if (pauses > 254) throw Fail("bytecode", "too many pauses", 0, 0);
+    if (!fn.shape.inputs.empty()) throw Fail("bytecode", "a coroutine has no inputs", 0, 0);
+    for (const Insn& in : fn.code) {
+      if (in.op == Op::Addr || in.op == Op::Load || in.op == Op::Store) {
+        throw Fail("bytecode", "a coroutine cannot take a pointer", in.line, 0);
+      }
+    }
+    co_guarded.assign(fn.nslots, 0);
+    for (const Insn& in : fn.code) {
+      if (in.op == Op::StaticInit && in.imm == 0 && in.dst < fn.nslots) co_guarded[in.dst] = 1;
+    }
+    /* Loop limits and other temps are not user locals, but a yield in the
+       middle of a do still needs them. Each one is its own static cell. */
+    for (uint32_t s = 0; s < fn.nslots; ++s) {
+      uint8_t f = s < fn.flag.size() ? fn.flag[s] : 0;
+      if (f & kFlagStatic) continue;
+      if (s < fn.flag.size()) fn.flag[s] = static_cast<uint8_t>(f | kFlagStatic);
+      if (s < fn.slot_name.size()) fn.slot_name[s] += "#" + std::to_string(s);
+    }
+    uint32_t state = fresh("co_state");
+    track(state, kFlagStatic);
+    uint32_t busy = fresh("co_busy");
+    track(busy, kFlagStatic);
+    std::vector<uint32_t> arms;
+    for (const Insn& in : fn.code)
+      if (in.op == Op::Pause) arms.push_back(lab());
+    uint32_t dead = lab();
+    uint32_t running = lab();
+    std::vector<Insn> pre;
+    auto reload = [&](uint32_t slot) {
+      uint32_t skip = lab();
+      Insn chk;
+      chk.op = Op::StaticInit;
+      chk.dst = slot;
+      chk.lhs = skip;
+      chk.imm = 0;
+      chk.atom = unit->atom_i32;
+      pre.push_back(chk);
+      Insn sk;
+      sk.op = Op::Label;
+      sk.imm = skip;
+      pre.push_back(sk);
+    };
+    for (uint32_t s = 0; s < fn.nslots;) {
+      uint8_t f = s < fn.flag.size() ? fn.flag[s] : 0;
+      if ((f & kFlagStatic) == 0) {
+        ++s;
+        continue;
+      }
+      const std::string name = s < fn.slot_name.size() ? fn.slot_name[s] : std::string();
+      uint32_t e = s + 1;
+      while (e < fn.nslots && e < fn.flag.size() && (fn.flag[e] & kFlagStatic) && e < fn.slot_name.size() &&
+             fn.slot_name[e] == name) {
+        ++e;
+      }
+      reload(s);
+      s = e;
+    }
+    auto cmp_jump = [&](uint64_t value, uint32_t target, int line) {
+      uint32_t imm = fresh("imm");
+      uint32_t cond = fresh("cmp");
+      uint32_t next = lab();
+      Insn lit;
+      lit.op = Op::Imm;
+      lit.atom = unit->atom_i32;
+      lit.dst = imm;
+      lit.imm = value;
+      lit.line = line;
+      pre.push_back(lit);
+      Insn eq;
+      eq.op = Op::Eq;
+      eq.atom = unit->atom_bool;
+      eq.src = unit->atom_i32;
+      eq.dst = cond;
+      eq.lhs = state;
+      eq.rhs = imm;
+      eq.line = line;
+      pre.push_back(eq);
+      Insn br;
+      br.op = Op::Br;
+      br.lhs = cond;
+      br.imm = next;
+      br.atom = unit->atom_bool;
+      br.line = line;
+      pre.push_back(br);
+      Insn go;
+      go.op = Op::Jmp;
+      go.imm = target;
+      go.line = line;
+      pre.push_back(go);
+      Insn sk;
+      sk.op = Op::Label;
+      sk.imm = next;
+      pre.push_back(sk);
+    };
+    int line0 = fn.code.empty() ? 1 : fn.code[0].line;
+    cmp_jump(255, dead, line0);
+    {
+      uint32_t zero = fresh("imm");
+      uint32_t cond = fresh("cmp");
+      Insn lit;
+      lit.op = Op::Imm;
+      lit.atom = unit->atom_i32;
+      lit.dst = zero;
+      lit.imm = 0;
+      lit.line = line0;
+      pre.push_back(lit);
+      Insn eq;
+      eq.op = Op::Eq;
+      eq.atom = unit->atom_bool;
+      eq.src = unit->atom_i32;
+      eq.dst = cond;
+      eq.lhs = busy;
+      eq.rhs = zero;
+      eq.line = line0;
+      pre.push_back(eq);
+      Insn br;
+      br.op = Op::Br;
+      br.lhs = cond;
+      br.imm = running;
+      br.atom = unit->atom_bool;
+      br.line = line0;
+      pre.push_back(br);
+    }
+    set_state(pre, busy, 1, line0);
+    {
+      Insn sav;
+      sav.op = Op::StaticInit;
+      sav.dst = busy;
+      sav.imm = 1;
+      sav.atom = unit->atom_i32;
+      sav.line = line0;
+      pre.push_back(sav);
+    }
+    for (size_t k = 0; k < arms.size(); ++k) cmp_jump(static_cast<uint64_t>(k + 1), arms[k], line0);
+    std::vector<Insn> mid;
+    size_t pk = 0;
+    for (const Insn& in : fn.code) {
+      if (in.op == Op::Pause) {
+        set_state(mid, busy, 0, in.line);
+        set_state(mid, state, static_cast<uint64_t>(pk + 1), in.line);
+        save_groups(mid, in.line);
+        Insn ret;
+        ret.op = Op::Ret;
+        ret.atom = in.atom;
+        ret.dst = in.lhs;
+        ret.line = in.line;
+        mid.push_back(ret);
+        Insn sk;
+        sk.op = Op::Label;
+        sk.imm = arms[pk];
+        mid.push_back(sk);
+        ++pk;
+        continue;
+      }
+      if (in.op == Op::Ret) {
+        set_state(mid, busy, 0, in.line);
+        set_state(mid, state, 255, in.line);
+        save_groups(mid, in.line);
+      }
+      mid.push_back(in);
+    }
+    Insn sk;
+    sk.op = Op::Label;
+    sk.imm = dead;
+    mid.push_back(sk);
+    Insn trap;
+    trap.op = Op::Trap;
+    trap.note = "coroutine is finished";
+    trap.line = line0;
+    mid.push_back(trap);
+    Insn runl;
+    runl.op = Op::Label;
+    runl.imm = running;
+    mid.push_back(runl);
+    Insn busy_trap;
+    busy_trap.op = Op::Trap;
+    busy_trap.note = "coroutine is already running";
+    busy_trap.line = line0;
+    mid.push_back(busy_trap);
+    pre.insert(pre.end(), mid.begin(), mid.end());
+    fn.code = std::move(pre);
+  }
+
   void run(const Function& src) {
     fn.shape = src.shape;
     fn.divzero = src.divzero;
+    fn.parallel = src.parallel;
+    fn.jit_hint = src.jit_hint;
+    fn.comptime = src.comptime;
+    fn.gpu = src.gpu;
+    fn.onfail_lab = -1;
+    vec_all = src.vectorize;
+    vec_dos = 0;
+    fn.require = src.require != nullptr;
+    fn.fn_mark = 0;
+    for (Mutator m : src.shape.mutators) {
+      fn.fn_mark = static_cast<uint16_t>(fn.fn_mark | (uint16_t{1} << static_cast<unsigned>(m)));
+    }
     if (src.method && src.here) {
       VarShape here;
       here.name = "HERE";
@@ -1245,10 +1864,12 @@ struct Lowerer {
     }
     tally_exprs(src.body, fn.drop_n, fn.reuse_n, fn.range_n);
     tally_loops(src.body, fn.inc_n, fn.forward_n);
+    coro = stmt_pauses(src.body);
     for (const VarShape& in : fn.shape.inputs) {
       uint32_t id = fresh(in.name);
       slots[in.name] = id;
       track(id, kFlagTracked);
+      mark_slot(id, in.mutators);
     }
     if (src.require) {
       uint32_t cond = emit_expr(*src.require);
@@ -1265,6 +1886,24 @@ struct Lowerer {
       mark(ok);
     }
     emit_stmts(src.body);
+    if (vec_all && vec_dos == 0) warn_vec(src.body.empty() ? 0 : src.body[0].line);
+    lower_coroutine();
+    if (fn.onfail_lab >= 0) {
+      for (Insn& in : fn.code) {
+        if (in.op == Op::Trap && in.note.empty()) {
+          in.note = "onfail";
+          in.imm = static_cast<uint64_t>(fn.onfail_lab);
+        }
+      }
+    }
+    if (src.gpu) {
+      for (const Insn& in : fn.code) {
+        if (in.op == Op::Br || in.op == Op::Jmp || in.op == Op::BrRange || in.op == Op::Call || in.op == Op::Pause ||
+            in.op == Op::Fork || in.op == Op::Start || in.op == Op::Trap) {
+          throw Fail("bytecode", "a @gpuparallel function is uniform", in.line, 0);
+        }
+      }
+    }
     for (const VarShape& in : fn.shape.inputs) {
       if (in.atom && in.atom->family == Family::Pointer) fn.cell_ptr = true;
     }
@@ -1291,6 +1930,8 @@ struct Lowerer {
           why = "call";
         else if (in.op == Op::Threads) why = "threads";
         else if (in.op == Op::Freemem) why = "freemem";
+        else if (in.op == Op::Mutate) why = "mutate";
+        else if (in.op == Op::Replace) why = "replace";
         else if (in.op == Op::Addr || in.op == Op::Load || in.op == Op::Store) why = "pointer";
       }
       if (!why.empty()) throw Fail("bytecode", "@inlined function is not pure (" + why + ")", src.body.empty() ? 0 : src.body[0].line, 0);
@@ -1342,9 +1983,14 @@ void require_returns(const BcFunc& fn) {
 
 Program lower(const Unit& unit) {
   std::unordered_map<std::string, uint32_t> fn_of;
-  for (uint32_t i = 0; i < unit.fns.size(); ++i) fn_of[unit.fns[i].shape.name] = i;
+  uint32_t n = 0;
+  for (const Function& fn : unit.fns) {
+    if (fn.abstract_fn) continue;
+    fn_of[fn.shape.name] = n++;
+  }
   Program prog;
   for (const Function& fn : unit.fns) {
+    if (fn.abstract_fn) continue;
     Lowerer low;
     low.unit = &unit;
     low.fn_of = &fn_of;

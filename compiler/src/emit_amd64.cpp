@@ -1,4 +1,5 @@
 #include "tp/arch.hpp"
+#include "tp/vec.hpp"
 
 #include <cstring>
 #include <string>
@@ -7,7 +8,38 @@
 namespace tp {
 namespace {
 
-bool is_f64(const Atom* atom) { return atom && atom->family == Family::Float; }
+bool is_f64(const Atom* atom) { return atom && atom->name == "f64"; }
+
+bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
+  if (idx < 0 || static_cast<size_t>(idx) >= prog.fns.size()) return true;
+  if (seen[static_cast<size_t>(idx)]) return false;
+  seen[static_cast<size_t>(idx)] = 1;
+  const BcFunc& c = prog.fns[static_cast<size_t>(idx)];
+  if (c.cell_ptr) return true;
+  for (uint8_t f : c.flag)
+    if (f & (kFlagStatic | kFlagMutex)) return true;
+  for (const Insn& in : c.code) {
+    if (in.op == Op::Call) {
+      if (shares_cells(prog, static_cast<int>(in.imm), seen)) return true;
+      continue;
+    }
+    if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
+        in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
+        in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate || in.op == Op::Replace ||
+        in.op == Op::CoReset)
+      return true;
+  }
+  return false;
+}
+
+bool pure_lane(const Program& prog, uint32_t idx) {
+  if (idx >= prog.fns.size()) return false;
+  const BcFunc& c = prog.fns[idx];
+  if (c.shape.inputs.size() != 1 || !c.shape.inputs[0].atom || c.shape.inputs[0].atom->name != "i32") return false;
+  if (c.shape.outputs.size() != 1 || !c.shape.outputs[0].atom || c.shape.outputs[0].atom->name != "f64") return false;
+  std::vector<char> seen(prog.fns.size(), 0);
+  return !shares_cells(prog, static_cast<int>(idx), seen);
+}
 
 std::string hex64(uint64_t v) {
   static const char* d = "0123456789abcdef";
@@ -51,6 +83,7 @@ std::string emit_amd64(const Program& prog) {
   bool saw_host = false;
   bool saw_bmp = false;
   bool saw_fork = false;
+  bool saw_lane = false;
   bool saw_load = false;
   bool any_mutex = false;
   bool any_bmp = false;
@@ -86,11 +119,17 @@ std::string emit_amd64(const Program& prog) {
     std::string tag = clean(fn.shape.name) + "_" + std::to_string(fn_i++);
     std::vector<std::string> memop(fn.nslots);
     std::vector<std::string> guard(fn.nslots);
+    struct Slab {
+      std::string name;
+      uint32_t count = 0;
+      std::string guard;
+    };
+    std::vector<Slab> slabs;
     int frame_n = 0;
     for (uint32_t s = 0; s < fn.nslots;) {
       bool st = s < fn.flag.size() && (fn.flag[s] & kFlagStatic);
       if (!st) {
-        memop[s] = "-" + std::to_string(8 * (frame_n + 1)) + "(%rbp)";
+        memop[s] = "-" + std::to_string(16 + 8 * (frame_n + 1)) + "(%rbp)";
         ++frame_n;
         ++s;
         continue;
@@ -105,20 +144,26 @@ std::string emit_amd64(const Program& prog) {
       std::string slab = ".Ltp_st_" + tag + "_" + std::to_string(s);
       std::string glab = ".Ltp_og_" + tag + "_" + std::to_string(s);
       guard[s] = glab;
-      bss += "    .align 8\n" + slab + ":\n    .zero " + std::to_string(static_cast<unsigned long long>(count) * 8ull) + "\n";
+      bool mx = s < fn.flag.size() && (fn.flag[s] & kFlagMutex);
+      bss += mx ? "    .align 64\n" : "    .align 8\n";
+      bss += slab + ":\n    .zero " + std::to_string(static_cast<unsigned long long>(count) * 8ull) + "\n";
       bss += glab + ":\n    .zero 1\n";
+      slabs.push_back(Slab{slab, count, glab});
       for (uint32_t k = s; k < e; ++k) {
         int off = 8 * (static_cast<int>(count) - 1 - static_cast<int>(k - s));
         memop[k] = off == 0 ? slab + "(%rip)" : slab + "+" + std::to_string(off) + "(%rip)";
       }
       s = e;
     }
-    int frame = ((frame_n * 8) + 15) & ~15;
+    int bytes = frame_n * 8 + 16;
+    int frame = (bytes + 15) & ~15;
     if (frame < 16) frame = 16;
+    if (bytes > 4096) frame = (bytes + 4095) & ~4095;
     out += "    .globl " + fn.shape.name + "\n";
     out += fn.shape.name + ":\n";
     out += "    push %rbp\n    mov %rsp, %rbp\n";
     out += "    sub $" + std::to_string(frame) + ", %rsp\n";
+    out += "    mov %r12, -8(%rbp)\n    mov %r14, -16(%rbp)\n";
     auto slot = [&](uint32_t id) { return memop.at(id); };
     auto lab = [&](uint64_t id) { return ".L" + fn.shape.name + "_" + std::to_string(id); };
     if (fn.shape.inputs.size() > 14) throw Fail("amd64", "more than 6 arguments", 0, 0);
@@ -299,8 +344,644 @@ std::string emit_amd64(const Program& prog) {
       out += "    " + std::string(how) + " " + slot(in.rhs) + ", %xmm0\n";
       out += "    movsd %xmm0, " + slot(in.dst) + "\n";
     };
+    auto trit = [&](const Insn& in, const char* how) -> bool {
+      if (!in.atom || in.atom->family != Family::Ternary) return false;
+      int n = in.atom->bits / 2;
+      if (std::string(how) == "neg") {
+        out += "    mov " + slot(in.lhs) + ", %rdi\n";
+        out += "    mov $" + std::to_string(n) + ", %esi\n";
+        out += "    call tp_trit_neg@PLT\n";
+      } else if (std::string(how) == "sub") {
+        out += "    mov " + slot(in.rhs) + ", %rdi\n";
+        out += "    mov $" + std::to_string(n) + ", %esi\n";
+        out += "    call tp_trit_neg@PLT\n";
+        out += "    mov %rax, %rsi\n";
+        out += "    mov " + slot(in.lhs) + ", %rdi\n";
+        out += "    mov $" + std::to_string(n) + ", %edx\n";
+        out += "    call tp_trit_add@PLT\n";
+      } else {
+        out += "    mov " + slot(in.lhs) + ", %rdi\n";
+        out += "    mov " + slot(in.rhs) + ", %rsi\n";
+        out += "    mov $" + std::to_string(n) + ", %edx\n";
+        out += "    call tp_trit_add@PLT\n";
+      }
+      out += "    mov %rax, " + slot(in.dst) + "\n";
+      return true;
+    };
+    auto emit_vec = [&](const Insn& in, const char* op) {
+      bool i32s = in.atom->name == "i32x8";
+      int half = i32s ? 4 : 2;
+      auto gather = [&](uint32_t base, const char* dest) {
+        out += "    vpxor %xmm2, %xmm2, %xmm2\n";
+        for (int i = 0; i < half; ++i) {
+          out += i32s ? "    vpinsrd $" : "    vpinsrq $";
+          out += std::to_string(i) + ", " + slot(base + static_cast<uint32_t>(i)) + ", %xmm2, %xmm2\n";
+        }
+        out += "    vpxor %xmm3, %xmm3, %xmm3\n";
+        for (int i = 0; i < half; ++i) {
+          out += i32s ? "    vpinsrd $" : "    vpinsrq $";
+          out += std::to_string(i) + ", " + slot(base + static_cast<uint32_t>(half + i)) + ", %xmm3, %xmm3\n";
+        }
+        out += "    vinserti128 $1, %xmm3, %ymm2, %" + std::string(dest) + "\n";
+      };
+      gather(in.lhs, "ymm0");
+      gather(in.rhs, "ymm1");
+      out += "    " + std::string(op) + " %ymm1, %ymm0, %ymm0\n";
+      out += "    vextracti128 $1, %ymm0, %xmm3\n";
+      for (int i = 0; i < half; ++i) {
+        out += i32s ? "    vpextrd $" : "    vpextrq $";
+        out += std::to_string(i) + ", %xmm0, " + slot(in.dst + static_cast<uint32_t>(i)) + "\n";
+      }
+      for (int i = 0; i < half; ++i) {
+        out += i32s ? "    vpextrd $" : "    vpextrq $";
+        out += std::to_string(i) + ", %xmm3, " + slot(in.dst + static_cast<uint32_t>(half + i)) + "\n";
+      }
+      out += "    vzeroupper\n";
+    };
+    struct Home {
+      int8_t fp = -1;
+      int8_t gp = -1;
+      bool dirty = false;
+      int bits = 32;
+    };
+    struct Loc {
+      bool mem = true;
+      int reg = -1;
+      int bits = 32;
+      uint32_t slot = 0;
+    };
+    std::vector<char> pin(fn.nslots, 0);
+    for (uint32_t s = 0; s < fn.nslots; ++s) {
+      if (s < fn.flag.size() && (fn.flag[s] & (kFlagStatic | kFlagMutex))) pin[s] = 1;
+    }
     for (const Insn& in : fn.code) {
+      if (in.op != Op::Addr || in.lhs >= fn.nslots) continue;
+      std::string name = in.lhs < fn.slot_name.size() ? fn.slot_name[in.lhs] : std::string();
+      if (name.empty()) {
+        pin[in.lhs] = 1;
+        continue;
+      }
+      for (uint32_t s = 0; s < fn.nslots; ++s)
+        if (s < fn.slot_name.size() && fn.slot_name[s] == name) pin[s] = 1;
+    }
+    std::vector<Home> home(fn.nslots);
+    int fp_of[4] = {-1, -1, -1, -1};
+    int gp_of[2] = {-1, -1};
+    int cur_ip = 0;
+    std::vector<std::vector<int>> reads(fn.nslots);
+    {
+      auto note_s = [&](int i, uint32_t s) {
+        if (s < fn.nslots) reads[s].push_back(i);
+      };
+      for (int i = 0; i < static_cast<int>(fn.code.size()); ++i) {
+        const Insn& in = fn.code[static_cast<size_t>(i)];
+        switch (in.op) {
+          case Op::Imm:
+          case Op::Label:
+          case Op::Jmp:
+          case Op::Trap:
+          case Op::StaticInit:
+            break;
+          case Op::Ret:
+            note_s(i, in.dst);
+            break;
+          case Op::Call:
+            for (uint32_t a : in.args) note_s(i, a);
+            break;
+          case Op::Mov:
+          case Op::Neg:
+          case Op::Not:
+          case Op::BitNot:
+          case Op::Br:
+          case Op::BrRange:
+          case Op::Load:
+          case Op::Addr:
+          case Op::Cast:
+          case Op::Print:
+          case Op::Randf:
+            note_s(i, in.lhs);
+            break;
+          case Op::Store:
+            note_s(i, in.lhs);
+            note_s(i, in.rhs);
+            break;
+          default:
+            note_s(i, in.lhs);
+            note_s(i, in.rhs);
+            for (uint32_t a : in.args) note_s(i, a);
+            break;
+        }
+      }
+    }
+    auto used_from = [&](uint32_t s, int at) {
+      if (s >= fn.nslots) return false;
+      for (int p : reads[s])
+        if (p >= at) return true;
+      return false;
+    };
+    auto spill_fp = [&](int r) {
+      int s = fp_of[r];
+      if (s < 0 || !home[static_cast<size_t>(s)].dirty) return;
+      out += "    movsd %xmm" + std::to_string(8 + r) + ", " + slot(static_cast<uint32_t>(s)) + "\n";
+      home[static_cast<size_t>(s)].dirty = false;
+    };
+    auto spill_gp = [&](int r) {
+      int s = gp_of[r];
+      if (s < 0 || !home[static_cast<size_t>(s)].dirty) return;
+      std::string name = home[static_cast<size_t>(s)].bits >= 64 ? (r == 0 ? "%r12" : "%r14") : (r == 0 ? "%r12d" : "%r14d");
+      out += "    mov " + name + ", " + slot(static_cast<uint32_t>(s)) + "\n";
+      home[static_cast<size_t>(s)].dirty = false;
+    };
+    auto barrier = [&]() {
+      for (int r = 0; r < 4; ++r) {
+        int s = fp_of[r];
+        if (s >= 0 && home[static_cast<size_t>(s)].dirty && used_from(static_cast<uint32_t>(s), cur_ip)) spill_fp(r);
+        if (s >= 0) {
+          home[static_cast<size_t>(s)].fp = -1;
+          home[static_cast<size_t>(s)].dirty = false;
+        }
+        fp_of[r] = -1;
+      }
+      for (int r = 0; r < 2; ++r) {
+        int s = gp_of[r];
+        if (s >= 0 && home[static_cast<size_t>(s)].dirty && used_from(static_cast<uint32_t>(s), cur_ip)) spill_gp(r);
+        if (s >= 0) {
+          home[static_cast<size_t>(s)].gp = -1;
+          home[static_cast<size_t>(s)].dirty = false;
+        }
+        gp_of[r] = -1;
+      }
+    };
+    auto forget = [&](uint32_t s) {
+      if (s >= fn.nslots) return;
+      Home& h = home[s];
+      if (h.fp >= 0) {
+        fp_of[h.fp] = -1;
+        h.fp = -1;
+      }
+      if (h.gp >= 0) {
+        gp_of[h.gp] = -1;
+        h.gp = -1;
+      }
+      h.dirty = false;
+    };
+    auto bind_fp = [&](uint32_t dst, int reg) {
+      Home& h = home[dst];
+      if (h.fp >= 0 && h.fp != reg) fp_of[h.fp] = -1;
+      if (h.gp >= 0) {
+        gp_of[h.gp] = -1;
+        h.gp = -1;
+      }
+      fp_of[reg] = static_cast<int>(dst);
+      h.fp = static_cast<int8_t>(reg);
+      h.dirty = true;
+      h.bits = 64;
+    };
+    auto bind_gp = [&](uint32_t dst, int reg, int bits) {
+      Home& h = home[dst];
+      if (h.gp >= 0 && h.gp != reg) gp_of[h.gp] = -1;
+      if (h.fp >= 0) {
+        fp_of[h.fp] = -1;
+        h.fp = -1;
+      }
+      gp_of[reg] = static_cast<int>(dst);
+      h.gp = static_cast<int8_t>(reg);
+      h.dirty = true;
+      h.bits = bits >= 64 ? 64 : 32;
+    };
+    auto alloc_fp = [&](int ex1, int ex2) {
+      for (int r = 0; r < 4; ++r)
+        if (fp_of[r] < 0 && r != ex1 && r != ex2) return r;
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int r = 0; r < 4; ++r) {
+          if (r == ex1 || r == ex2 || fp_of[r] < 0) continue;
+          int s = fp_of[r];
+          bool later = used_from(static_cast<uint32_t>(s), cur_ip);
+          if (pass == 0 && later) continue;
+          if (later) spill_fp(r);
+          home[static_cast<size_t>(s)].fp = -1;
+          home[static_cast<size_t>(s)].dirty = false;
+          fp_of[r] = -1;
+          return r;
+        }
+      }
+      return -1;
+    };
+    auto alloc_gp = [&](int ex1, int ex2) {
+      for (int r = 0; r < 2; ++r)
+        if (gp_of[r] < 0 && r != ex1 && r != ex2) return r;
+      for (int pass = 0; pass < 2; ++pass) {
+        for (int r = 0; r < 2; ++r) {
+          if (r == ex1 || r == ex2 || gp_of[r] < 0) continue;
+          int s = gp_of[r];
+          bool later = used_from(static_cast<uint32_t>(s), cur_ip);
+          if (pass == 0 && later) continue;
+          if (later) spill_gp(r);
+          home[static_cast<size_t>(s)].gp = -1;
+          home[static_cast<size_t>(s)].dirty = false;
+          gp_of[r] = -1;
+          return r;
+        }
+      }
+      return -1;
+    };
+    auto take_fp = [&](uint32_t s) {
+      Loc L;
+      L.slot = s;
+      L.bits = 64;
+      if (s >= fn.nslots || pin[s]) return L;
+      Home& h = home[s];
+      if (h.gp >= 0) {
+        spill_gp(h.gp);
+        gp_of[h.gp] = -1;
+        h.gp = -1;
+      }
+      if (h.fp < 0) return L;
+      L.mem = false;
+      L.reg = h.fp;
+      return L;
+    };
+    auto take_gp = [&](uint32_t s, int bits) {
+      Loc L;
+      L.slot = s;
+      L.bits = bits >= 64 ? 64 : 32;
+      if (s >= fn.nslots || pin[s]) return L;
+      Home& h = home[s];
+      if (h.fp >= 0) {
+        spill_fp(h.fp);
+        fp_of[h.fp] = -1;
+        h.fp = -1;
+      }
+      if (h.gp < 0 || h.bits != L.bits) {
+        if (h.gp >= 0) {
+          spill_gp(h.gp);
+          gp_of[h.gp] = -1;
+          h.gp = -1;
+        }
+        return L;
+      }
+      L.mem = false;
+      L.reg = h.gp;
+      return L;
+    };
+    auto fp_txt = [&](const Loc& L) {
+      if (L.mem) return slot(L.slot);
+      return std::string("%xmm") + std::to_string(8 + L.reg);
+    };
+    auto gp_txt = [&](const Loc& L) {
+      if (L.mem) return slot(L.slot);
+      if (L.bits >= 64) return L.reg == 0 ? std::string("%r12") : std::string("%r14");
+      return L.reg == 0 ? std::string("%r12d") : std::string("%r14d");
+    };
+    auto pick_fp = [&](uint32_t dst, const Loc& L, const Loc& R) {
+      int lr = L.mem ? -1 : L.reg;
+      int rr = R.mem ? -1 : R.reg;
+      if (dst == L.slot && lr >= 0 && lr != rr) return lr;
+      if (dst < fn.nslots && !pin[dst] && home[dst].fp >= 0 && home[dst].fp != lr && home[dst].fp != rr) return static_cast<int>(home[dst].fp);
+      int got = alloc_fp(lr, rr);
+      if (got >= 0) return got;
+      return alloc_fp(-1, -1);
+    };
+    auto pick_gp = [&](uint32_t dst, const Loc& L, const Loc& R, int bits) {
+      int lr = L.mem ? -1 : L.reg;
+      int rr = R.mem ? -1 : R.reg;
+      int want = bits >= 64 ? 64 : 32;
+      if (dst == L.slot && lr >= 0 && lr != rr && L.bits == want) return lr;
+      if (dst < fn.nslots && !pin[dst] && home[dst].gp >= 0 && home[dst].bits == want && home[dst].gp != lr && home[dst].gp != rr)
+        return static_cast<int>(home[dst].gp);
+      int got = alloc_gp(lr, rr);
+      if (got >= 0) return got;
+      return alloc_gp(-1, -1);
+    };
+    auto gpr = [&](int reg, int bits) {
+      if (bits >= 64) return reg == 0 ? std::string("%r12") : std::string("%r14");
+      return reg == 0 ? std::string("%r12d") : std::string("%r14d");
+    };
+    auto fpr = [&](int reg) { return std::string("%xmm") + std::to_string(8 + reg); };
+    auto scalar_atom = [&](const Atom* a) {
+      return a && (a->name == "i32" || a->name == "i64" || a->name == "bool" || a->name == "f64");
+    };
+    auto can_cache = [&](const Insn& in) {
+      if (in.dst >= fn.nslots) return false;
+      if (in.atom && (vec_name(in.atom->name) || in.atom->family == Family::Ternary)) return false;
+      if (!scalar_atom(in.atom)) return false;
+      switch (in.op) {
+        case Op::Imm:
+        case Op::Mov:
+        case Op::Neg:
+          return true;
+        case Op::Add:
+        case Op::Sub:
+        case Op::Mul:
+          return true;
+        case Op::And:
+        case Op::Or:
+        case Op::Xor:
+        case Op::BitNot:
+        case Op::Shl:
+        case Op::Shr:
+          return !is_f64(in.atom);
+        case Op::Not:
+          return true;
+        case Op::Eq:
+        case Op::Ne:
+        case Op::Lt:
+        case Op::Le:
+        case Op::Gt:
+        case Op::Ge:
+          return in.src && scalar_atom(in.src);
+        default:
+          return false;
+      }
+    };
+    auto emit_cached = [&](const Insn& in) {
+      int wide_bits = in.atom && in.atom->bits >= 64 && !is_f64(in.atom) ? 64 : 32;
+      if (in.op == Op::Imm) {
+        forget(in.dst);
+        if (in.atom && in.atom->bits >= 64) out += "    movabs $" + std::to_string(static_cast<int64_t>(in.imm)) + ", %rax\n";
+        else out += "    mov $" + std::to_string(static_cast<int32_t>(in.imm)) + ", %eax\n";
+        out += "    mov " + std::string(in.atom && in.atom->bits >= 64 ? "%rax" : "%eax") + ", " + slot(in.dst) + "\n";
+        return;
+      }
+      if (in.op == Op::Mov) {
+        if (in.dst == in.lhs) return;
+        if (is_f64(in.atom)) {
+          Loc L = take_fp(in.lhs);
+          if (L.mem && in.lhs < fn.nslots && !pin[in.lhs]) {
+            int r = alloc_fp(-1, -1);
+            if (r >= 0) {
+              out += "    movsd " + slot(in.lhs) + ", " + fpr(r) + "\n";
+              bind_fp(in.lhs, r);
+              L.mem = false;
+              L.reg = r;
+            }
+          }
+          if (!L.mem && !pin[in.dst] && !used_from(in.lhs, cur_ip + 1)) {
+            int r = L.reg;
+            home[in.lhs].fp = -1;
+            home[in.lhs].dirty = false;
+            fp_of[r] = -1;
+            bind_fp(in.dst, r);
+            return;
+          }
+          if (pin[in.dst]) {
+            out += "    movsd " + fp_txt(L) + ", %xmm0\n    movsd %xmm0, " + slot(in.dst) + "\n";
+            forget(in.dst);
+            return;
+          }
+          int D = pick_fp(in.dst, L, Loc{});
+          if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+          if (D != L.reg || L.mem) out += "    movsd " + fp_txt(L) + ", " + fpr(D) + "\n";
+          bind_fp(in.dst, D);
+          return;
+        }
+        Loc L = take_gp(in.lhs, wide_bits);
+        if (L.mem && in.lhs < fn.nslots && !pin[in.lhs]) {
+          int r = alloc_gp(-1, -1);
+          if (r >= 0) {
+            out += "    mov " + slot(in.lhs) + ", " + gpr(r, wide_bits) + "\n";
+            bind_gp(in.lhs, r, wide_bits);
+            L.mem = false;
+            L.reg = r;
+            L.bits = wide_bits;
+          }
+        }
+        if (!L.mem && !pin[in.dst] && L.bits == wide_bits && !used_from(in.lhs, cur_ip + 1)) {
+          int r = L.reg;
+          home[in.lhs].gp = -1;
+          home[in.lhs].dirty = false;
+          gp_of[r] = -1;
+          bind_gp(in.dst, r, wide_bits);
+          return;
+        }
+        if (pin[in.dst]) {
+          out += "    mov " + gp_txt(L) + ", " + (wide_bits >= 64 ? "%rax" : "%eax") + "\n";
+          out += "    mov " + std::string(wide_bits >= 64 ? "%rax" : "%eax") + ", " + slot(in.dst) + "\n";
+          forget(in.dst);
+          return;
+        }
+        int D = pick_gp(in.dst, L, Loc{}, wide_bits);
+        if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        if (D != L.reg || L.mem) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
+        bind_gp(in.dst, D, wide_bits);
+        return;
+      }
+      if (in.op == Op::Add || in.op == Op::Sub || in.op == Op::Mul) {
+        const char* how = in.op == Op::Add ? "add" : in.op == Op::Sub ? "sub" : "mul";
+        if (is_f64(in.atom)) {
+          const char* fhow = in.op == Op::Add ? "addsd" : in.op == Op::Sub ? "subsd" : "mulsd";
+          Loc L = take_fp(in.lhs);
+          Loc R = take_fp(in.rhs);
+          if (pin[in.dst]) {
+            int D = pick_fp(fn.nslots, L, R);
+            if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+            if (L.mem || L.reg != D) out += "    movsd " + fp_txt(L) + ", " + fpr(D) + "\n";
+            out += "    " + std::string(fhow) + " " + fp_txt(R) + ", " + fpr(D) + "\n";
+            out += "    movsd " + fpr(D) + ", " + slot(in.dst) + "\n";
+            if (fp_of[D] >= 0) {
+              home[static_cast<size_t>(fp_of[D])].fp = -1;
+              fp_of[D] = -1;
+            }
+            forget(in.dst);
+            return;
+          }
+          bool inplace = in.dst == in.lhs && !L.mem && L.reg != (R.mem ? -1 : R.reg);
+          int D = inplace ? L.reg : pick_fp(in.dst, L, R);
+          if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+          if (!inplace && (L.mem || L.reg != D)) out += "    movsd " + fp_txt(L) + ", " + fpr(D) + "\n";
+          out += "    " + std::string(fhow) + " " + fp_txt(R) + ", " + fpr(D) + "\n";
+          bind_fp(in.dst, D);
+          return;
+        }
+        const char* ihow = in.op == Op::Mul ? "imul" : how;
+        Loc L = take_gp(in.lhs, wide_bits);
+        Loc R = take_gp(in.rhs, wide_bits);
+        auto gp_finish = [&](int D) {
+          if (pin[in.dst]) {
+            out += "    mov " + gpr(D, wide_bits) + ", " + slot(in.dst) + "\n";
+            if (gp_of[D] >= 0) {
+              home[static_cast<size_t>(gp_of[D])].gp = -1;
+              gp_of[D] = -1;
+            }
+            forget(in.dst);
+            return;
+          }
+          bind_gp(in.dst, D, wide_bits);
+        };
+        if (pin[in.dst]) {
+          int D = pick_gp(fn.nslots, L, R, wide_bits);
+          if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+          if (L.mem || L.reg != D) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
+          out += "    " + std::string(ihow) + " " + gp_txt(R) + ", " + gpr(D, wide_bits) + "\n";
+          gp_finish(D);
+          return;
+        }
+        bool inplace = in.dst == in.lhs && !L.mem && L.bits == wide_bits && L.reg != (R.mem ? -1 : R.reg);
+        int D = inplace ? L.reg : pick_gp(in.dst, L, R, wide_bits);
+        if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        if (!inplace && (L.mem || L.reg != D)) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
+        out += "    " + std::string(ihow) + " " + gp_txt(R) + ", " + gpr(D, wide_bits) + "\n";
+        gp_finish(D);
+        return;
+      }
+      if (in.op == Op::And || in.op == Op::Or || in.op == Op::Xor || in.op == Op::BitNot) {
+        const char* ihow = in.op == Op::And ? "and" : in.op == Op::Or ? "or" : in.op == Op::Xor ? "xor" : "not";
+        Loc L = take_gp(in.lhs, wide_bits);
+        Loc R = in.op == Op::BitNot ? Loc{} : take_gp(in.rhs, wide_bits);
+        int D = pick_gp(pin[in.dst] ? fn.nslots : in.dst, L, R, wide_bits);
+        if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        if (L.mem || L.reg != D) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
+        if (in.op == Op::BitNot) out += "    not " + gpr(D, wide_bits) + "\n";
+        else out += "    " + std::string(ihow) + " " + gp_txt(R) + ", " + gpr(D, wide_bits) + "\n";
+        if (pin[in.dst]) {
+          out += "    mov " + gpr(D, wide_bits) + ", " + slot(in.dst) + "\n";
+          if (gp_of[D] >= 0) {
+            home[static_cast<size_t>(gp_of[D])].gp = -1;
+            gp_of[D] = -1;
+          }
+          forget(in.dst);
+        } else {
+          bind_gp(in.dst, D, wide_bits);
+        }
+        return;
+      }
+      if (in.op == Op::Neg) {
+        if (is_f64(in.atom)) {
+          Loc L = take_fp(in.lhs);
+          int D = pick_fp(pin[in.dst] ? fn.nslots : in.dst, L, Loc{});
+          if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+          out += "    xorpd %xmm0, %xmm0\n";
+          out += "    movsd " + fp_txt(L) + ", %xmm1\n";
+          out += "    subsd %xmm1, %xmm0\n";
+          out += "    movsd %xmm0, " + fpr(D) + "\n";
+          if (pin[in.dst]) {
+            out += "    movsd " + fpr(D) + ", " + slot(in.dst) + "\n";
+            if (fp_of[D] >= 0) {
+              home[static_cast<size_t>(fp_of[D])].fp = -1;
+              fp_of[D] = -1;
+            }
+            forget(in.dst);
+          } else {
+            bind_fp(in.dst, D);
+          }
+          return;
+        }
+        needs_fail = true;
+        Loc L = take_gp(in.lhs, wide_bits);
+        out += "    mov " + gp_txt(L) + ", " + std::string(wide_bits >= 64 ? "%rax" : "%eax") + "\n";
+        if (wide_bits >= 64) out += "    movabs $-9223372036854775808, %r11\n    cmp %r11, %rax\n";
+        else out += "    cmpl $-2147483648, %eax\n";
+        out += "    je .Ltp_fail\n";
+        out += wide_bits >= 64 ? "    neg %rax\n" : "    neg %eax\n";
+        int D = pick_gp(pin[in.dst] ? fn.nslots : in.dst, Loc{}, Loc{}, wide_bits);
+        if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        out += "    mov " + std::string(wide_bits >= 64 ? "%rax" : "%eax") + ", " + gpr(D, wide_bits) + "\n";
+        if (pin[in.dst]) {
+          out += "    mov " + gpr(D, wide_bits) + ", " + slot(in.dst) + "\n";
+          if (gp_of[D] >= 0) {
+            home[static_cast<size_t>(gp_of[D])].gp = -1;
+            gp_of[D] = -1;
+          }
+          forget(in.dst);
+        } else {
+          bind_gp(in.dst, D, wide_bits);
+        }
+        return;
+      }
+      if (in.op == Op::Shl || in.op == Op::Shr) {
+        needs_fail = true;
+        Loc L = take_gp(in.lhs, wide_bits);
+        Loc R = take_gp(in.rhs, 32);
+        out += "    mov " + gp_txt(R) + ", %ecx\n";
+        out += "    cmpl $" + std::to_string(in.atom->bits) + ", %ecx\n";
+        out += "    jae .Ltp_fail\n";
+        int D = pick_gp(pin[in.dst] ? fn.nslots : in.dst, L, Loc{}, wide_bits);
+        if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        if (L.mem || L.reg != D) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
+        out += in.op == Op::Shl ? "    shl %cl, " : "    sar %cl, ";
+        out += gpr(D, wide_bits) + "\n";
+        if (pin[in.dst]) {
+          out += "    mov " + gpr(D, wide_bits) + ", " + slot(in.dst) + "\n";
+          if (gp_of[D] >= 0) {
+            home[static_cast<size_t>(gp_of[D])].gp = -1;
+            gp_of[D] = -1;
+          }
+          forget(in.dst);
+        } else {
+          bind_gp(in.dst, D, wide_bits);
+        }
+        return;
+      }
+      if (in.op == Op::Not || in.op == Op::Eq || in.op == Op::Ne || in.op == Op::Lt || in.op == Op::Le || in.op == Op::Gt ||
+          in.op == Op::Ge) {
+        bool fcmp = in.op != Op::Not && in.src && in.src->family == Family::Float;
+        if (fcmp) {
+          Loc L = take_fp(in.lhs);
+          Loc R = take_fp(in.rhs);
+          if (L.mem) {
+            out += "    movsd " + fp_txt(L) + ", %xmm0\n";
+            out += "    ucomisd " + fp_txt(R) + ", %xmm0\n";
+          } else {
+            out += "    ucomisd " + fp_txt(R) + ", " + fp_txt(L) + "\n";
+          }
+          const char* set = "sete";
+          if (in.op == Op::Ne) set = "setne";
+          if (in.op == Op::Lt) set = "setb";
+          if (in.op == Op::Le) set = "setbe";
+          if (in.op == Op::Gt) set = "seta";
+          if (in.op == Op::Ge) set = "setae";
+          out += "    " + std::string(set) + " %al\n";
+          if (in.op == Op::Ne) out += "    setp %cl\n    or %cl, %al\n";
+          else if (in.op != Op::Gt && in.op != Op::Ge) out += "    setnp %cl\n    and %cl, %al\n";
+        } else if (in.op == Op::Not) {
+          Loc L = take_gp(in.lhs, 32);
+          out += "    cmpl $0, " + gp_txt(L) + "\n";
+          out += "    sete %al\n";
+        } else {
+          int sb = in.src && in.src->bits >= 64 ? 64 : 32;
+          Loc L = take_gp(in.lhs, sb);
+          Loc R = take_gp(in.rhs, sb);
+          if (L.mem) {
+            out += "    mov " + gp_txt(L) + ", " + std::string(sb >= 64 ? "%rax" : "%eax") + "\n";
+            out += "    cmp " + gp_txt(R) + ", " + std::string(sb >= 64 ? "%rax" : "%eax") + "\n";
+          } else {
+            out += "    cmp " + gp_txt(R) + ", " + gp_txt(L) + "\n";
+          }
+          const char* set = "sete";
+          if (in.op == Op::Ne) set = "setne";
+          if (in.op == Op::Lt) set = "setl";
+          if (in.op == Op::Le) set = "setle";
+          if (in.op == Op::Gt) set = "setg";
+          if (in.op == Op::Ge) set = "setge";
+          out += "    " + std::string(set) + " %al\n";
+        }
+        out += "    movzbl %al, %eax\n";
+        int D = pick_gp(pin[in.dst] ? fn.nslots : in.dst, Loc{}, Loc{}, 32);
+        if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        out += "    mov %eax, " + gpr(D, 32) + "\n";
+        if (pin[in.dst]) {
+          out += "    mov " + gpr(D, 32) + ", " + slot(in.dst) + "\n";
+          if (gp_of[D] >= 0) {
+            home[static_cast<size_t>(gp_of[D])].gp = -1;
+            gp_of[D] = -1;
+          }
+          forget(in.dst);
+        } else {
+          bind_gp(in.dst, D, 32);
+        }
+        return;
+      }
+      throw Fail("amd64", "no scalar register", in.line, 0);
+    };
+    for (const Insn& in : fn.code) {
+      cur_ip = static_cast<int>(&in - fn.code.data());
       mx_reads(in);
+      if (can_cache(in)) {
+        emit_cached(in);
+        mx_writes(in);
+        continue;
+      }
+      barrier();
       if (in.op == Op::Label) {
         out += lab(in.imm) + ":\n";
         continue;
@@ -337,14 +1018,28 @@ std::string emit_amd64(const Program& prog) {
           }
           break;
         case Op::Add:
+          if (in.atom && vec_name(in.atom->name)) {
+            emit_vec(in, in.atom->name == "f64x4" ? "vaddpd" : in.atom->name == "i64x4" ? "vpaddq" : "vpaddd");
+            break;
+          }
+          if (trit(in, "add")) break;
           if (is_f64(in.atom)) fbin(in, "addsd");
           else binary("add");
           break;
         case Op::Sub:
+          if (in.atom && vec_name(in.atom->name)) {
+            emit_vec(in, in.atom->name == "f64x4" ? "vsubpd" : in.atom->name == "i64x4" ? "vpsubq" : "vpsubd");
+            break;
+          }
+          if (trit(in, "sub")) break;
           if (is_f64(in.atom)) fbin(in, "subsd");
           else binary("sub");
           break;
         case Op::Mul:
+          if (in.atom && vec_name(in.atom->name)) {
+            emit_vec(in, in.atom->name == "f64x4" ? "vmulpd" : in.atom->name == "i64x4" ? "vpmullq" : "vpmulld");
+            break;
+          }
           if (is_f64(in.atom)) fbin(in, "mulsd");
           else binary("imul");
           break;
@@ -402,6 +1097,124 @@ std::string emit_amd64(const Program& prog) {
           out += "    mov " + std::string(in.op == Op::Div ? reg : (srcwide ? "%rdx" : "%edx")) + ", " + slot(in.dst) + "\n";
           break;
         }
+        case Op::FloorDiv: {
+          if (is_f64(in.atom)) {
+            needs_fail = true;
+            std::string skip = ".Lchk" + std::to_string(chk++);
+            std::string dodiv = ".Lchk" + std::to_string(chk++);
+            out += "    movsd " + slot(in.rhs) + ", %xmm1\n";
+            out += "    xorpd %xmm0, %xmm0\n";
+            out += "    ucomisd %xmm0, %xmm1\n";
+            out += "    jp " + dodiv + "\n";
+            out += "    jne " + dodiv + "\n";
+            if (fn.divzero == 0) {
+              out += "    jmp .Ltp_fail\n";
+            } else if (fn.divzero == 2) {
+              out += "    movabs $9223372036854775807, %rax\n";
+              out += "    mov %rax, " + slot(in.dst) + "\n";
+              out += "    jmp " + skip + "\n";
+            } else {
+              out += "    movsd %xmm0, " + slot(in.dst) + "\n";
+              out += "    jmp " + skip + "\n";
+            }
+            out += dodiv + ":\n";
+            fbin(in, "divsd");
+            out += "    movsd " + slot(in.dst) + ", %xmm0\n";
+            out += "    roundsd $1, %xmm0, %xmm0\n";
+            out += "    movsd %xmm0, " + slot(in.dst) + "\n";
+            out += skip + ":\n";
+            break;
+          }
+          bool srcwide = in.atom->bits == 64;
+          needs_fail = true;
+          std::string skip = ".Lchk" + std::to_string(chk++);
+          std::string store = ".Lchk" + std::to_string(chk++);
+          out += "    cmp" + std::string(srcwide ? "q" : "l") + " $0, " + slot(in.rhs) + "\n";
+          out += "    je .Ltp_fail\n";
+          out += "    mov " + slot(in.lhs) + ", " + reg + "\n";
+          out += "    cmp" + std::string(srcwide ? "q" : "l") + " $-1, " + slot(in.rhs) + "\n";
+          out += "    jne " + skip + "\n";
+          if (srcwide) out += "    movabs $-9223372036854775808, %r11\n    cmp %r11, %rax\n";
+          else out += "    cmpl $-2147483648, %eax\n";
+          out += "    je .Ltp_fail\n";
+          out += skip + ":\n";
+          out += "    mov " + slot(in.lhs) + ", " + reg + "\n";
+          out += srcwide ? "    cqo\n    idivq " : "    cdq\n    idivl ";
+          out += slot(in.rhs) + "\n";
+          out += srcwide ? "    test %rdx, %rdx\n" : "    test %edx, %edx\n";
+          out += "    jz " + store + "\n";
+          if (srcwide) {
+            out += "    mov " + slot(in.lhs) + ", %r10\n";
+            out += "    xor " + slot(in.rhs) + ", %r10\n";
+          } else {
+            out += "    mov " + slot(in.lhs) + ", %r10d\n";
+            out += "    xor " + slot(in.rhs) + ", %r10d\n";
+          }
+          out += "    jns " + store + "\n";
+          out += srcwide ? "    dec %rax\n" : "    dec %eax\n";
+          out += store + ":\n";
+          out += "    mov " + std::string(reg) + ", " + slot(in.dst) + "\n";
+          break;
+        }
+        case Op::Pow: {
+          if (is_f64(in.atom)) {
+            out += "    movsd " + slot(in.lhs) + ", %xmm0\n";
+            out += "    movsd " + slot(in.rhs) + ", %xmm1\n";
+            out += "    call pow@PLT\n";
+            out += "    movsd %xmm0, " + slot(in.dst) + "\n";
+            break;
+          }
+          bool srcwide = in.atom->bits == 64;
+          needs_fail = true;
+          std::string done = ".Lchk" + std::to_string(chk++);
+          std::string nz = ".Lchk" + std::to_string(chk++);
+          std::string nb0 = ".Lchk" + std::to_string(chk++);
+          std::string n1 = ".Lchk" + std::to_string(chk++);
+          std::string nm1 = ".Lchk" + std::to_string(chk++);
+          std::string odd = ".Lchk" + std::to_string(chk++);
+          std::string loop = ".Lchk" + std::to_string(chk++);
+          out += "    mov " + slot(in.rhs) + ", " + std::string(srcwide ? "%rcx" : "%ecx") + "\n";
+          out += srcwide ? "    cmpq $0, %rcx\n" : "    cmpl $0, %ecx\n";
+          out += "    jl .Ltp_fail\n";
+          out += srcwide ? "    jne " + nz + "\n" : "    jne " + nz + "\n";
+          out += srcwide ? "    movq $1, %rax\n" : "    movl $1, %eax\n";
+          out += "    jmp " + done + "\n";
+          out += nz + ":\n";
+          out += "    mov " + slot(in.lhs) + ", " + reg + "\n";
+          out += srcwide ? "    cmpq $0, %rax\n" : "    cmpl $0, %eax\n";
+          out += "    jne " + nb0 + "\n";
+          out += srcwide ? "    xor %rax, %rax\n" : "    xor %eax, %eax\n";
+          out += "    jmp " + done + "\n";
+          out += nb0 + ":\n";
+          out += srcwide ? "    cmpq $1, %rax\n" : "    cmpl $1, %eax\n";
+          out += "    jne " + n1 + "\n";
+          out += srcwide ? "    movq $1, %rax\n" : "    movl $1, %eax\n";
+          out += "    jmp " + done + "\n";
+          out += n1 + ":\n";
+          out += srcwide ? "    cmpq $-1, %rax\n" : "    cmpl $-1, %eax\n";
+          out += "    jne " + nm1 + "\n";
+          out += srcwide ? "    testq $1, %rcx\n" : "    testl $1, %ecx\n";
+          out += "    jnz " + odd + "\n";
+          out += srcwide ? "    movq $1, %rax\n" : "    movl $1, %eax\n";
+          out += "    jmp " + done + "\n";
+          out += odd + ":\n";
+          out += srcwide ? "    movq $-1, %rax\n" : "    movl $-1, %eax\n";
+          out += "    jmp " + done + "\n";
+          out += nm1 + ":\n";
+          out += "    cmp" + std::string(srcwide ? "q" : "l") + " $" + std::to_string(in.atom->bits) + ", " +
+                 std::string(srcwide ? "%rcx" : "%ecx") + "\n";
+          out += "    jg .Ltp_fail\n";
+          out += "    mov " + std::string(reg) + ", " + std::string(srcwide ? "%r11" : "%r11d") + "\n";
+          out += srcwide ? "    movq $1, %rax\n" : "    movl $1, %eax\n";
+          out += loop + ":\n";
+          out += srcwide ? "    imulq %r11, %rax\n" : "    imull %r11d, %eax\n";
+          out += "    jo .Ltp_fail\n";
+          out += srcwide ? "    decq %rcx\n" : "    decl %ecx\n";
+          out += "    jnz " + loop + "\n";
+          out += done + ":\n";
+          out += "    mov " + std::string(reg) + ", " + slot(in.dst) + "\n";
+          break;
+        }
         case Op::Shl:
         case Op::Shr:
           needs_fail = true;
@@ -414,6 +1227,7 @@ std::string emit_amd64(const Program& prog) {
           out += "    mov " + std::string(reg) + ", " + slot(in.dst) + "\n";
           break;
         case Op::Neg:
+          if (trit(in, "neg")) break;
           if (is_f64(in.atom)) {
             out += "    xorpd %xmm0, %xmm0\n";
             out += "    movsd " + slot(in.lhs) + ", %xmm1\n";
@@ -493,6 +1307,10 @@ std::string emit_amd64(const Program& prog) {
           out += "    cmp $0, %rax\n    jl .Ltp_fail\n    cmp $0, %rcx\n    jl .Ltp_fail\n";
           out += "    imul %rcx, %rax\n    mov %rax, " + slot(in.dst) + "\n";
           break;
+        case Op::Mutate:
+          throw Fail("amd64", "mutate is a host fork", in.line, 0);
+        case Op::Replace:
+          throw Fail("amd64", "replace is a jit hook", in.line, 0);
         case Op::Addr:
           out += "    lea " + slot(in.lhs) + ", %rax\n    mov %rax, " + slot(in.dst) + "\n";
           break;
@@ -534,7 +1352,15 @@ std::string emit_amd64(const Program& prog) {
             if (in.op == Op::Le) set = "setbe";
             if (in.op == Op::Gt) set = "seta";
             if (in.op == Op::Ge) set = "setae";
-            out += "    " + std::string(set) + " %al\n    movzbl %al, %eax\n";
+            out += "    " + std::string(set) + " %al\n";
+            /* Unordered (NaN) sets PF. eq/lt/le are false then. ne is true.
+               gt and ge already come out false because CF is set. */
+            if (in.op == Op::Ne) {
+              out += "    setp %cl\n    or %cl, %al\n";
+            } else if (in.op != Op::Gt && in.op != Op::Ge) {
+              out += "    setnp %cl\n    and %cl, %al\n";
+            }
+            out += "    movzbl %al, %eax\n";
             out += "    mov %eax, " + slot(in.dst) + "\n";
             break;
           }
@@ -561,9 +1387,27 @@ std::string emit_amd64(const Program& prog) {
           else out += "    mov " + slot(in.dst) + ", " + std::string(in.atom && in.atom->bits == 64 ? "%rax" : "%eax") + "\n";
           if (pop_mx) out += "    call .Ltp_mx_pop\n";
           if (pop_ext) out += "    call .Ltp_ext_pop\n";
+          out += "    mov -8(%rbp), %r12\n    mov -16(%rbp), %r14\n";
           out += "    leave\n    ret\n";
           break;
         case Op::Cast: {
+          if (in.src && in.src->family == Family::Ternary && in.atom &&
+              (in.atom->family == Family::SignedInt || in.atom->family == Family::UnsignedInt)) {
+            out += "    mov " + slot(in.lhs) + ", %rdi\n";
+            out += "    mov $" + std::to_string(in.src->bits / 2) + ", %esi\n";
+            out += "    call tp_trit_to_int@PLT\n";
+            out += "    mov %rax, " + slot(in.dst) + "\n";
+            break;
+          }
+          if (in.atom && in.atom->family == Family::Ternary && in.src &&
+              (in.src->family == Family::SignedInt || in.src->family == Family::UnsignedInt)) {
+            if (in.src->bits >= 64) out += "    mov " + slot(in.lhs) + ", %rdi\n";
+            else out += "    movslq " + slot(in.lhs) + ", %rdi\n";
+            out += "    mov $" + std::to_string(in.atom->bits / 2) + ", %esi\n";
+            out += "    call tp_int_to_trit@PLT\n";
+            out += "    mov %rax, " + slot(in.dst) + "\n";
+            break;
+          }
           bool to_f = is_f64(in.atom);
           bool from_int = in.src && (in.src->family == Family::SignedInt || in.src->family == Family::UnsignedInt);
           if (to_f && from_int) {
@@ -714,7 +1558,56 @@ std::string emit_amd64(const Program& prog) {
         }
         case Op::Start: {
           saw_fork = true;
+          needs_fail = true;
           const BcFunc& callee = prog.fns[in.imm];
+          std::string offn = std::to_string(8 * in.imm);
+          out += "    mov .Ltp_fork_n+" + offn + "(%rip), %rax\n";
+          out += "    cmp $1, %rax\n    jl .Ltp_fail\n";
+          out += "    cmp $64, %rax\n    jg .Ltp_fail\n";
+          if (pure_lane(prog, static_cast<uint32_t>(in.imm))) {
+            saw_lane = true;
+            std::string head = ".Llane" + std::to_string(run_n);
+            std::string made = ".Llanem" + std::to_string(run_n);
+            std::string join = ".Llanej" + std::to_string(run_n);
+            std::string joined = ".Llanejd" + std::to_string(run_n);
+            std::string sum = ".Llanes" + std::to_string(run_n);
+            std::string done = ".Llaned" + std::to_string(run_n);
+            ++run_n;
+            out += "    push %r12\n    push %r13\n    push %r14\n    push %r15\n";
+            out += "    mov %rax, %r12\n";
+            out += "    sub $2560, %rsp\n";
+            out += "    mov %rsp, %r13\n";
+            out += "    lea 2048(%rsp), %r14\n";
+            out += "    xor %r15, %r15\n";
+            out += head + ":\n    cmp %r12, %r15\n    jge " + made + "\n";
+            out += "    mov %r15, %rax\n    shl $5, %rax\n    lea (%r13,%rax), %rdi\n";
+            out += "    lea " + callee.shape.name + "(%rip), %rax\n";
+            out += "    mov %rax, (%rdi)\n";
+            out += "    mov %r15, 8(%rdi)\n";
+            out += "    mov %rdi, %rcx\n";
+            out += "    mov %r15, %rax\n    shl $3, %rax\n    lea (%r14,%rax), %rdi\n";
+            out += "    xor %esi, %esi\n";
+            out += "    lea .Ltp_lane_go(%rip), %rdx\n";
+            out += "    xor %eax, %eax\n";
+            out += "    call pthread_create@PLT\n";
+            out += "    test %eax, %eax\n    jnz .Ltp_fail\n";
+            out += "    inc %r15\n    jmp " + head + "\n";
+            out += made + ":\n    xor %r15, %r15\n";
+            out += join + ":\n    cmp %r12, %r15\n    jge " + joined + "\n";
+            out += "    mov %r15, %rax\n    shl $3, %rax\n    mov (%r14,%rax), %rdi\n";
+            out += "    xor %esi, %esi\n";
+            out += "    call pthread_join@PLT\n";
+            out += "    inc %r15\n    jmp " + join + "\n";
+            out += joined + ":\n    xorpd %xmm0, %xmm0\n    xor %r15, %r15\n";
+            out += sum + ":\n    cmp %r12, %r15\n    jge " + done + "\n";
+            out += "    mov %r15, %rax\n    shl $5, %rax\n";
+            out += "    addsd 16(%r13,%rax), %xmm0\n";
+            out += "    inc %r15\n    jmp " + sum + "\n";
+            out += done + ":\n    movsd %xmm0, " + slot(in.dst) + "\n";
+            out += "    add $2560, %rsp\n";
+            out += "    pop %r15\n    pop %r14\n    pop %r13\n    pop %r12\n";
+            break;
+          }
           std::string head = ".Lrun" + std::to_string(run_n);
           std::string done = ".Lrund" + std::to_string(run_n);
           ++run_n;
@@ -768,13 +1661,58 @@ std::string emit_amd64(const Program& prog) {
           if (in.imm == 0) {
             out += "    cmpb $0, " + guard[in.dst] + "(%rip)\n";
             out += "    jne " + lab(in.lhs) + "\n";
-          } else {
+          } else if (in.imm == 1) {
             out += "    movb $1, " + guard[in.dst] + "(%rip)\n";
           }
+          break;
+        case Op::CoReset:
+          out += "    call " + clean(in.note) + "_co_reset\n";
+          break;
+        case Op::Trap:
+          if (in.note == "onfail") {
+            out += "    jmp " + lab(in.imm) + "\n";
+            break;
+          }
+          needs_fail = true;
+          out += "    jmp .Ltp_fail\n";
           break;
         case Op::Jmp:
         case Op::Br:
         case Op::Label:
+          break;
+        case Op::RngNew:
+          if (in.imm == 1) out += "    mov " + slot(in.lhs) + ", %rdi\n    call tp_rng_clone@PLT\n";
+          else out += "    mov " + slot(in.lhs) + ", %rdi\n    call tp_rng_new@PLT\n";
+          out += "    mov %rax, " + slot(in.dst) + "\n";
+          break;
+        case Op::Rand: {
+          int bits = in.atom ? in.atom->bits : 32;
+          out += "    mov " + slot(in.lhs) + ", %rdi\n";
+          if (in.atom && in.atom->bits >= 64) out += "    mov " + slot(in.rhs) + ", %rsi\n";
+          else out += "    movslq " + slot(in.rhs) + ", %rsi\n";
+          if (!in.args.empty()) {
+            if (in.atom && in.atom->bits >= 64) out += "    mov " + slot(in.args[0]) + ", %rdx\n";
+            else out += "    movslq " + slot(in.args[0]) + ", %rdx\n";
+          } else {
+            out += "    mov %rsi, %rdx\n";
+          }
+          out += "    mov $" + std::to_string(bits) + ", %ecx\n";
+          out += "    call tp_rand_range@PLT\n";
+          out += "    mov %rax, " + slot(in.dst) + "\n";
+          break;
+        }
+        case Op::Randf:
+          out += "    mov " + slot(in.lhs) + ", %rdi\n";
+          out += "    call tp_randf@PLT\n";
+          out += "    movsd %xmm0, " + slot(in.dst) + "\n";
+          break;
+        case Op::Dpbusd:
+          out += "    mov " + slot(in.args[0]) + ", %eax\n    movd %eax, %xmm0\n";
+          out += "    mov " + slot(in.lhs) + ", %eax\n    movd %eax, %xmm1\n";
+          out += "    mov " + slot(in.rhs) + ", %eax\n    movd %eax, %xmm2\n";
+          out += "    vpdpbusd %xmm2, %xmm1, %xmm0\n";
+          out += "    movd %xmm0, %eax\n";
+          out += "    mov %eax, " + slot(in.dst) + "\n";
           break;
         default:
           throw Fail("amd64", "no row for this opcode yet", in.line, 0);
@@ -783,7 +1721,23 @@ std::string emit_amd64(const Program& prog) {
     }
     if (pop_mx) out += "    call .Ltp_mx_pop\n";
     if (pop_ext) out += "    call .Ltp_ext_pop\n";
-    if (fn.shape.outputs.empty()) out += "    leave\n    ret\n";
+    if (fn.shape.outputs.empty()) out += "    mov -8(%rbp), %r12\n    mov -16(%rbp), %r14\n    leave\n    ret\n";
+    bool coro = false;
+    for (const std::string& slot_name : fn.slot_name)
+      if (slot_name == "co_state") coro = true;
+    if (coro) {
+      std::string rname = clean(fn.shape.name) + "_co_reset";
+      out += "    .globl " + rname + "\n" + rname + ":\n";
+      out += "    push %rbp\n    mov %rsp, %rbp\n";
+      for (const Slab& slab : slabs) {
+        for (uint32_t k = 0; k < slab.count; ++k) {
+          std::string mem = slab.name + "+" + std::to_string(8 * k) + "(%rip)";
+          out += "    movq $0, " + mem + "\n";
+        }
+        out += "    movb $0, " + slab.guard + "(%rip)\n";
+      }
+      out += "    leave\n    ret\n";
+    }
   }
   if (saw_bmp) {
     /* rdi ptr, rsi width, rdx height, rcx path, r8 bits. Element i is at
@@ -1495,6 +2449,17 @@ std::string emit_amd64(const Program& prog) {
     xor %eax, %eax
     ret
 )asm";
+  }
+  if (saw_lane) {
+    out += ".Ltp_lane_go:\n";
+    out += "    push %rbx\n";
+    out += "    mov %rdi, %rbx\n";
+    out += "    mov 8(%rbx), %edi\n";
+    out += "    call *(%rbx)\n";
+    out += "    movsd %xmm0, 16(%rbx)\n";
+    out += "    xor %eax, %eax\n";
+    out += "    pop %rbx\n";
+    out += "    ret\n";
   }
   if (needs_fail) out += ".Ltp_fail:\n    mov $1, %edi\n    call exit@PLT\n";
   if (saw_host) {

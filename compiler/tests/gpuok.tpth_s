@@ -1,0 +1,3 @@
+fn main in[] out[i32] @gpuparallel {
+  return 2 + 2;
+}

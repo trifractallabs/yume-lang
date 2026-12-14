@@ -1,0 +1,2 @@
+include lib;
+fn main in[] out[i32] { return 0; }

@@ -1,0 +1,9 @@
+fn layer in[fn(in[i32] out[i32]) next] out[here] {
+  return 1;
+}
+fn last in[i32 x] out[i32] {
+  return x + 4;
+}
+fn main in[] out[i32] {
+  return layer in[last];
+}

@@ -1,0 +1,7 @@
+fn pair[A, B] in[A x, B y] out[A] {
+  return x;
+}
+fn main in[] out[i32] {
+  i32 n = pair[i32, i64] in[4, 8];
+  return n;
+}

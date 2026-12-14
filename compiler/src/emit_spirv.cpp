@@ -11,6 +11,13 @@ std::string emit_spirv(const Program& prog) {
   std::string out = "; target spirv\n; ";
   out += stage_info("spirv").does;
   out += "\n; Vulkan loads this module. It does not switch on these opcodes.\n";
+  out += "; simd lut: the SPIR-V rows of the arch table. The interpreter stamps gpu= from this list. It does not launch.\n";
+  for (const ArchRow& row : kArch) {
+    if (row.target != Target::Spirv) continue;
+    out += "; spirv ";
+    out += row.atom;
+    out += "\n";
+  }
   for (const BcFunc& fn : prog.fns) {
     if (!fn.shape.inputs.empty()) {
       throw Fail("spirv", "a parameter has no SPIR-V calling convention yet", 0, 0);
@@ -147,6 +154,8 @@ std::string emit_spirv(const Program& prog) {
         case Op::Call:
         case Op::Threads:
         case Op::Freemem:
+        case Op::Mutate:
+        case Op::Replace:
           throw Fail("spirv", "a shader cannot ask the host or call with a host convention", in.line, 0);
         case Op::Addr:
         case Op::Load:

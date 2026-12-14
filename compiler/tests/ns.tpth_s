@@ -1,0 +1,8 @@
+namespace Draw {
+  fn id in[i32 x] out[i32] {
+    return x;
+  }
+}
+fn main in[] out[i32] {
+  return Draw.id in[4];
+}

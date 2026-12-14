@@ -1,0 +1,4 @@
+fn main in[] out[i32] {
+  i32 n = dpbusd in[16909060, 33685502, 3];
+  return n + 4;
+}

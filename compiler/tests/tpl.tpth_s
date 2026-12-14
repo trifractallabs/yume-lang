@@ -1,0 +1,6 @@
+fn id[T] in[T x] out[T] {
+  return x;
+}
+fn main in[] out[i32] {
+  return id[i32] in[7];
+}

@@ -1,0 +1,9 @@
+fn main in[] out[i32] {
+  f64 a = 1.5;
+  if a == 1.5 {
+    if a < 2.0 {
+      if a != 1.0 { return 1; }
+    }
+  }
+  return 0;
+}

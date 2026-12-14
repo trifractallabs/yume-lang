@@ -1,0 +1,6 @@
+fn main in[] out[i32] {
+  i32 n = 1;
+  faildefer { n = 9; }
+  defer { n = n + 4; }
+  return n;
+}

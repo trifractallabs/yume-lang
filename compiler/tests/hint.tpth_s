@@ -1,0 +1,6 @@
+fn id in[i32 x] out[i32] @jit_hint[mul_pow2] {
+  return x * 8;
+}
+fn main in[] out[i32] {
+  return id in[3];
+}

@@ -6,10 +6,11 @@ Language spec **1.0** is [USE.md](USE.md). That file wins. [MATRIX.md](MATRIX.md
 make -C compiler tpcc
 compiler/tpcc --run file.tpth_s
 compiler/tpcc --asm out.s file.tpth_s
+compiler/tpcc --flow file.tpth_s
 compiler/tpcc --jit file.tpth_s
 ```
 
-`python3 conformance/check.py` is the 1.0 suite. A green run is release **1.2 tripar**. This tree is that release. What the name covers, and what it does not, is [notes/TRIPAR.md](notes/TRIPAR.md).
+`python3 conformance/check.py` is the 1.0 suite. A green run is release **1.3 tripar**. The forms that landed are in [USE.md](USE.md): concurrent lanes for a pure worker, page placement, SIMD and AVX, `dpbusd` (`vpdpbusd`, not BF16), uniform `@gpuparallel` on the CPU, layout `flow`, generics past one type parameter, `out[here]`, `include` once, balanced ternary, `rng`, `@comptime` / `@compeval`, and `defer` / `onfail` / `faildefer`. What stayed cut is [notes/1.3.md](notes/1.3.md). What 1.2 covered is [notes/TRIPAR.md](notes/TRIPAR.md). Coroutines are in the spec and they are closed. A lane must not resume a copy another lane has not returned from.
 
 What the amd64 listing actually runs is [notes/implemented_in_compiler.md](notes/implemented_in_compiler.md). What the interpreter actually runs is [notes/implemented_in_enterpreter.md](notes/implemented_in_enterpreter.md). Behavior that is present and wrong is [notes/FIXES_NEEDED.md](notes/FIXES_NEEDED.md).
 

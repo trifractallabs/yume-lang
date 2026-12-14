@@ -1,0 +1,237 @@
+// Parallel merge sort of the street bitmap, by the same color name as colorsort.
+// A fork shares one @mutex cell. The pixels and the color keys are @static, so
+// every lane sees them. main calls the worker once, alone, to load the file and
+// write the keys. Then four lanes sort a quarter each, merge in pairs, and lane
+// 0 merges the halves. Each step waits until all four lanes have arrived.
+
+fn pack in[i32 r, i32 g, i32 b] out[i32] {
+  return r * 65536 + g * 256 + b;
+}
+
+fn shade in[i32 p] out[i32] {
+  i32 r = p / 65536;
+  i32 g = p / 256 - r * 256;
+  i32 b = p - p / 256 * 256;
+  i32 mx = r;
+  if g > mx { mx = g; }
+  if b > mx { mx = b; }
+  i32 mn = r;
+  if g < mn { mn = g; }
+  if b < mn { mn = b; }
+  if mx <= 40 { return 6; }
+  if mn >= 200 { return 7; }
+  if (mx - mn) * 100 / mx <= 15 {
+    if mx >= 210 { return 7; }
+    return 8;
+  }
+  i32 s = r + g + b;
+  i32 rp = r * 100 / s;
+  i32 gp = g * 100 / s;
+  i32 bp = b * 100 / s;
+  if (rp >= 32 && rp <= 60) && (gp >= 32 && gp <= 60) && (bp <= 18) { return 2; }
+  if (rp >= 45 && rp <= 85) && (gp >= 15 && gp <= 45) && (bp <= 25) { return 1; }
+  if (rp >= 50) && (gp <= 35) && (bp <= 35) { return 0; }
+  if (gp >= 45) && (rp <= 40) && (bp <= 40) { return 3; }
+  if (bp >= 45) && (rp <= 35) && (gp <= 35) { return 4; }
+  if (rp >= 25 && rp <= 60) && (gp <= 30) && (bp >= 25 && bp <= 70) && (bp >= gp + 15) { return 5; }
+  return 8;
+}
+
+fn sort in[i32 lane, i32* gate] out[f64] {
+  i32 n = 2249868;
+  i32 chunk = 562467;
+  i32 pix[2249868] @static;
+  i32 tmp[2249868] @static;
+  i32 key[2249868] @static;
+  i32 phase @static = 0;
+  i32 gen @static = 0;
+  i32 nwait @static = 0;
+  if phase == 0 {
+    loadbmp in["examples/street.bmp", pix];
+    i32 i = 0;
+    loop {
+      if !(i < n) { leave; }
+      key[i] = shade in[pix[i]];
+      i = i + 1;
+    }
+    phase = 1;
+    return 0.0;
+  }
+  i32 lo = lane * chunk;
+  i32 hi = lo + chunk;
+  i32 width = 1;
+  loop {
+    if !(width < chunk) { leave; }
+    i32 i0 = lo;
+    loop {
+      if !(i0 < hi) { leave; }
+      i32 mid = i0 + width;
+      if mid > hi { mid = hi; }
+      i32 end = mid + width;
+      if end > hi { end = hi; }
+      i32 a = i0;
+      i32 b = mid;
+      i32 t = i0;
+      loop {
+        if !(t < end) { leave; }
+        i32 froma = 0;
+        if b >= end {
+          froma = 1;
+        } else {
+          if a < mid {
+            if key[a] <= key[b] { froma = 1; }
+          }
+        }
+        if froma == 1 {
+          tmp[t] = pix[a];
+          a = a + 1;
+        } else {
+          tmp[t] = pix[b];
+          b = b + 1;
+        }
+        t = t + 1;
+      }
+      t = i0;
+      loop {
+        if !(t < end) { leave; }
+        pix[t] = tmp[t];
+        key[t] = shade in[pix[t]];
+        t = t + 1;
+      }
+      i0 = end;
+    }
+    width = width * 2;
+  }
+  lock[gate];
+  nwait = nwait + 1;
+  if nwait == 4 {
+    nwait = 0;
+    gen = gen + 1;
+    unlock[gate];
+  } else {
+    i32 g = gen;
+    unlock[gate];
+    loop {
+      lock[gate];
+      i32 now = gen;
+      unlock[gate];
+      if now != g { leave; }
+    }
+  }
+  if lane < 2 {
+    i32 mlo = lane * (chunk * 2);
+    i32 mmid = mlo + chunk;
+    i32 mhi = mmid + chunk;
+    i32 a = mlo;
+    i32 b = mmid;
+    i32 t = mlo;
+    loop {
+      if !(t < mhi) { leave; }
+      i32 froma = 0;
+      if b >= mhi {
+        froma = 1;
+      } else {
+        if a < mmid {
+          if key[a] <= key[b] { froma = 1; }
+        }
+      }
+      if froma == 1 {
+        tmp[t] = pix[a];
+        a = a + 1;
+      } else {
+        tmp[t] = pix[b];
+        b = b + 1;
+      }
+      t = t + 1;
+    }
+    t = mlo;
+    loop {
+      if !(t < mhi) { leave; }
+      pix[t] = tmp[t];
+      key[t] = shade in[pix[t]];
+      t = t + 1;
+    }
+  }
+  lock[gate];
+  nwait = nwait + 1;
+  if nwait == 4 {
+    nwait = 0;
+    gen = gen + 1;
+    unlock[gate];
+  } else {
+    i32 g = gen;
+    unlock[gate];
+    loop {
+      lock[gate];
+      i32 now = gen;
+      unlock[gate];
+      if now != g { leave; }
+    }
+  }
+  if lane == 0 {
+    i32 a = 0;
+    i32 b = chunk * 2;
+    i32 mid = chunk * 2;
+    i32 t = 0;
+    loop {
+      if !(t < n) { leave; }
+      i32 froma = 0;
+      if b >= n {
+        froma = 1;
+      } else {
+        if a < mid {
+          if key[a] <= key[b] { froma = 1; }
+        }
+      }
+      if froma == 1 {
+        tmp[t] = pix[a];
+        a = a + 1;
+      } else {
+        tmp[t] = pix[b];
+        b = b + 1;
+      }
+      t = t + 1;
+    }
+    t = 0;
+    loop {
+      if !(t < n) { leave; }
+      pix[t] = tmp[t];
+      t = t + 1;
+    }
+    savebmp in["examples/colorsort-merge.bmp", pix, 1732, 1299];
+    i32 count[9] = {0};
+    i32 bad = 0;
+    i32 prev = shade in[pix[0]];
+    count[prev] = 1;
+    t = 1;
+    loop {
+      if !(t < n) { leave; }
+      i32 s = shade in[pix[t]];
+      if s < prev { bad = bad + 1; }
+      count[s] = count[s] + 1;
+      prev = s;
+      t = t + 1;
+    }
+    i32 c = 0;
+    loop {
+      if !(c < 9) { leave; }
+      print in[count[c]];
+      c = c + 1;
+    }
+    print in[bad];
+    return as[f64, bad];
+  }
+  return 0.0;
+}
+
+fn main in[] out[i32] {
+  i32 gate @mutex = 0;
+  hold[gate] {
+    sort in[0, &gate];
+  }
+  fork sort in[4] with[gate];
+  f64 total = start sort;
+  finish sort;
+  print in[total];
+  return 0;
+}

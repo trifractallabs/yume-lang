@@ -1,0 +1,10 @@
+fn hot in[i32 n] out[i32] @inlined {
+  return n;
+}
+fn wide in[i32 n, i32 m] out[i32] {
+  return n;
+}
+fn main in[] out[i32] {
+  i32 ok = replace in["hot", "wide"];
+  return ok;
+}

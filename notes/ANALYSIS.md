@@ -1,110 +1,40 @@
-# Reference table
+# Relationship index
 
-Short version of the long note. This is the static table, built before emit. It is not a rewrite, and it is not ikitaku.
+Built after eval, from the bytecode interpret and emit run. `tpcc --flow file.tpth_s` writes `file.tpth_f` and `file.tpth_fh`. It does not run the program. Bytecode stays the program. The files are an index of that bytecode.
 
-The arithmetic, the `@globaloptimize` levels, and `@inlined` are already in the hosts. `@globaloptimize[02]` still selects `01`. Level `03` tags a function with a verb and may turn `* 2^k` into a shift. Ikitaku, if it is asked at all, is asked after a rewrite: proof, counterexample, or unknown. It does not fill this table.
+A row is an edge. The face is an endpoint: a function, a block, an instruction, or a slot. The vector is the order of the pair, `from` then `to`. The type is two integers. The first is the family. The second is a kind that is valid only inside that family. The human file prints that as `family.kind`. Attributes of a kind live in that family's table. They are not columns on a wider shared row.
 
-## What the table is
+Counts are sites in the bytecode, not runs.
 
-One record per function, one per name in that function, one per loop, one annotation pointer per call site, and one `op` per read, write, or call. The compiler already runs this from the parse, before the passes. `tpc --analyze file.tpth_s` prints it and does not compile.
-
-Counts are source sites, not runs. `i = i + 1` once in the text is one write, however many times the loop runs. A dynamic total is a later cost field. It is not this table.
-
-A name record holds the type, the decl line, every read line, every write line, and the function it sits in. A function record holds the shape, the calls, and the callers. A loop record says whether it has a cursor.
-
-A cursor is a name whose every store in that loop is `n = n + 1` or `++n`. A `do` counts, and its cursor is `i`. A bound is an integer name compared with that cursor (`i < n`) and not written in the loop. The count of a `do` is a bound when it is a name or a constant. `slot = slot + 1` followed by `slot = 0` is not a cursor. A forward loop with no bound is still not a class: pass 4 leaves it `unknown`.
-
-Pass 3 (`depend`) writes `flow`, `ctrl`, and `swap`. It does not know trip counts. Pass 4 (`profile`) is the O() scan. It runs once, callees first, and it walks the calls in the pass-3 order. It does not search for a bound the text does not name, and it does not decide the halting problem. `issue` is written at the end of pass 4, because `sooner` needs both the edges and the trips.
-
-| shape | class |
-|---|---|
-| No loop, or only `do n[constant]` | `O(1)`. The constant stays on `trip`, so `do n[2249868]` is `O(1)` with trip `2249868`. |
-| `i < n`, or `do n[n]`, and `n` is not written in the loop | `O(n)`. The trip is `n`. |
-| Nested loops, each with its own cursor | The degrees multiply. Two cursors both bounded by `n` are `O(n^2)`. Different names stay written: `O(m*n)`. |
-| An inner loop that only advances a cursor an outer loop already counts | It does not multiply. The shared cursor still hits its bound once. |
-| A call whose callee already has a class | The callee's degree is added to the loops around the call. |
-| No named bound, a `start` or `run`, a callee that is `unknown`, or a call cycle | `unknown`. `why` says which. |
-
-An early `leave` does not change the class. The bound is a ceiling, so the loop is still `O(n)`, and the exact trip is a range this pass does not write. Sequential loops take the heavier class, not the sum. `time` on the symbol row is this class. `cost` stays `unknown`: this is not a cycle count.
-
-## Two views of the same records
-
-The machine view is the braced records. One field per line, values split on spaces, `-` when empty. A parser stops at the line `--- source ---`.
-
-The human view is the source with a `<<<>>>` note on the lines the table mentioned. The note on a declaration is the whole record. The note on a use is only what that line reads or writes. These comments are printed. They are not part of the program, and feeding them back in is not a goal.
-
-## Annotation pointers
-
-A call, a method call, `start`, and `run` each get one `annptr` record. The id (`ap1`, `ap2`, …) is that invocation. Two calls to the same function are two ids. The record holds:
-
-| field | what it is |
-|---|---|
-| `id`, `instance` | This invocation. The two fields are the same id. |
-| `kind` | `call`, `method`, `start`, or `run`. |
-| `name`, `line`, `caller` | The name as written, the line, and the function that contains the site. |
-| `decl`, `decl_line` | The symbol-table slot of the declaration, and that declaration's line. A builtin has `decl -`. |
-| `recv` | The receiver, for a method. `-` otherwise. |
-| `args` | The argument names. A literal is its kind (`int`, `f64`), not a made-up name. |
-| `effect` | The callee's effect from its own record: `pure`, a builtin name, or the effect list. |
-
-The declaration lists those ids on `invoked`. A variable stays on its `name` record. This is still not a runtime pointer, and it still does not delete a check.
-
-## Call table
-
-Every read, write, and call is also an `op` in one master table. The atom is one of five:
-
-| atom | when |
-|---|---|
-| `get` | A read of a name. |
-| `set` | A write of a name, including the initializer. |
-| `pure` | A call whose body has no effect and no write through a pointer, `HERE`, or other parameter, and whose own calls are pure. |
-| `impure` | A call that prints, loads, starts, runs, or calls something impure. `start` and `run` are impure even when the worker is pure. |
-| `mutable` | A call that writes through a pointer or a parameter, or that calls a mutable function. |
-
-`in` is the locations the op reads. `out` is where the result goes. `instance` is the `annptr` for a call, and `-` for a get or a set.
-
-`drop yes` means the result is already the next location, so a later pass does not need a temporary and a copy. `out here` means that location is an input of the parent call (`into op5.in0`). `out` a name means the result is stored straight into that name. `into out` means the result is the function's own return. Anything else stays `tmp`.
+The file is two sections. The flow section is the tables above. The attribute section is the `@` marks, then the call's receiver and argument slots. A call edge stays in the flow section. Its `ann` is the join.
 
 ```text
-var = a in[b in[param]];
+<<<start_flow_annot>>>
+<<<end_flow_annot>>>
+<<<---------break----->>>
+<<<start_attribute_annot>>>
+<<<end_attribute_annot>>>
+<<<attri_annot>>>
 ```
 
-`b` is `atom pure`, `out here`, `into` the input of `a`. `a` is `atom pure`, `out var`. The return register of `b` is the argument register of `a`, and the return register of `a` is `var`. The table records that. It does not rewrite the assembly yet.
+In `.tpth_f` each attribute record is one line. The first number is the length. The rest are the bytes. Tag `1` is a mark. Tag `2` is a call. A mark byte is the mutator number: `const` 0, `mutex` 1, `static` 2, `ephemeral` 3, `freeze` 4, `inlined` 5, `val` 6, `config` 7, `xor` 8. `require` is 9, `divzero` is 10, `parallel` is 11. `config` stays `config`. It is not stored as `static`. The human file prints the same records as `@mark` and `@call`.
 
-## Flow
+| family | kind | vector | attributes |
+|---|---|---|---|
+| `branch` | `bool_false`, `bool_fall`, `range_out`, `range_in`, `jump`, `ret`, `fall` | block to block. `ret` has no destination | condition slot. A range also has `lo` and `hi`. `back` is set when the target begins at or above the branch. `bool_false` is taken when the slot is false. `range_out` is taken when the slot is outside `lo..hi`. `fall` is a block boundary with no condition |
+| `depend` | `value`, `order`, `back` | instruction to instruction. A parameter's definition is the function face | slot. `value` is the write a read uses. `order` is a later operation waiting on an earlier one. `back` is either of those crossing a loop. Slot `none` is an effect waiting on an earlier effect |
+| `use` | `read`, `write` | a read flows from the slot to the instruction. A write flows from the instruction to the slot | instruction, source line |
+| `call` | `call`, `method`, `start`, `run`, `loop` | instruction to the callee. `loop` is the hidden function for a loop body | effect, `ann`, instruction, source line. `ann` is that one invocation. Two calls are two ids |
 
-`flow`, `ctrl`, `swap`, and `issue` are the map of how a function runs. They do not reorder it, and they do not invent a function to stand in for another.
+A call is `method` when the callee's first input is `HERE`. There is no switch kind. `match` is already `if` before this index exists. A loop is not part of the caller's scope. Its body is a hidden function, and the caller has one `call.loop` edge to it. The hidden function is not a name in the program. Its edges are in the loop subsection.
 
-| record | what it says |
-|---|---|
-| `flow value` | This op produces a value that op reads. A call dropped into the next input is one of these. |
-| `flow order` | Same name, or a mutable call: the later op waits. A write waits for the reads of the value it replaces. |
-| `flow back` | The dependence crosses a loop iteration. |
-| `ctrl` | `then`, `else`, `enter`, `back`, `leave`, `merge`. Lines, not blocks. |
-| `swap` | A closed pipe of pure calls. Each result is the only call input of the next. A later rule may replace the pipe if it can prove the pipe acts as one function. `closed yes` is the permission to consider that. It is not the proof. |
-| `issue` | A call that needs two or more calls. `chain` is a pipe into one input (`a` flows into `b`). `free` is an input with no path to that chain, so it may run while the chain runs. `sooner yes` means every free trip is a known number smaller than the chain's tail, so the free call is done when the tail finishes if it starts with the tail. `sooner unknown` means a trip is not a number. `sooner no` means the free call is not shorter. |
+```text
+<<<start_loop_annot>>>
+<<<end_loop_annot>>>
+```
 
-An impure call is never `free`. Two prints stay in source order. A name written by one call and read by another is not free, even when both calls are pure.
+`effect` is an attribute, not a kind. It is `pure`, `impure`, or `mutable`. A store is mutable. A load, a file operation, a lock, a trap, a clock, `threads`, or `freemem` is impure. A print is not. It writes the log and does not change the program. A call takes the callee's effect. Mutable wins over impure, and impure wins over pure. `start` and `run` are impure even when the worker is pure. A function is pure when nothing in it raises that.
 
+`called-by` on the human file is the callers of that function, read off the call edges.
 
-## Patterns
-
-`reduce` counts source operations a common pattern can delete. `static` is only those. It is `drop` plus `reuse` plus `inc`.
-
-| pattern | what it deletes |
-|---|---|
-| `drop` | The copy of a call result into a temporary. The result is already the next location. |
-| `reuse` | A second `get` of a name on the same line, with no `set` of it in between. The value is already in a register. |
-| `inc` | The `get` of a cursor that is only `n = n + 1`. The store is an increment of that register. |
-| `range` | `x >= A && x <= B` with constant bounds. One unsigned compare, not two compares and an `and`. Counted on its own. It is not added into `static`, because that `and` is not one of the table's ops. When this test is the condition of an `if`, the compiler emits `sub` / `cmp` / `ja` instead of the `setcc` chains. A stored bool is left as written. |
-| `forward` | A loop whose cursor only increments. A pointer walk, not an index recalculated from zero. A shape, not a deleted op. |
-
-On the Cicero scan this is a few dozen source ops, not half the table. The larger cut is the lowering under each of those ops: a compare becomes a chain of boolean stores, and an index becomes a multiply, a bounds check, and a present check. Those are the phase-4 rewrites. This table is what tells them the pattern is legal.
-
-
-
-## What it is not
-
-Not a scored symbol table. That table is not in this release. No lower, average, or upper cycle count. The `profile` pass is only the O() ceiling above. It is not a measured run, and a loop written without a bound is not given one.
-
-Not a pass that deletes a bounds check. The cursor and the bound are the fact that pass would read. The phase-4 reductions in [x86-op-table.md](x86-op-table.md) are still not built.
+Not in this index: trip counts, an `O()` class, `swap`, `issue`, or `sooner`. `--active` records call counts while the interpreter runs. That is a different record.

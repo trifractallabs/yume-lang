@@ -1,0 +1,12 @@
+fn main in[] out[i32] {
+  rng e = rng[1];
+  i32 a = rand in[e, 0, 10];
+  i32 b = rand in[e, 0, 10];
+  i32 c = rand in[e, 0, 10];
+  f64 u = randf in[e];
+  print in[a];
+  print in[b];
+  print in[c];
+  print in[u];
+  return a + b + c;
+}

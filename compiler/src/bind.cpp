@@ -1,5 +1,6 @@
 #include "tp/arith.hpp"
 #include "tp/unit.hpp"
+#include "tp/vec.hpp"
 
 #include <fstream>
 #include <sstream>
@@ -11,7 +12,7 @@ namespace tp {
 namespace {
 
 struct Cursor {
-  const std::vector<Token>& toks;
+  std::vector<Token>& toks;
   size_t i = 0;
 
   const Token& cur() const { return toks[i]; }
@@ -66,6 +67,70 @@ bool width_fits(int bits, int64_t v) {
   return v >= -lim && v < lim;
 }
 
+std::unique_ptr<Expr> clone_expr(const Expr& e) {
+  auto n = std::make_unique<Expr>();
+  n->kind = e.kind;
+  n->atom = e.atom;
+  n->name = e.name;
+  n->op = e.op;
+  n->bits = e.bits;
+  n->is_float = e.is_float;
+  n->aux = e.aux;
+  n->line = e.line;
+  n->col = e.col;
+  if (e.lhs) n->lhs = clone_expr(*e.lhs);
+  if (e.rhs) n->rhs = clone_expr(*e.rhs);
+  for (const auto& a : e.args)
+    if (a) n->args.push_back(clone_expr(*a));
+  return n;
+}
+
+Stmt clone_stmt(const Stmt& s) {
+  Stmt n;
+  n.kind = s.kind;
+  n.var = s.var;
+  if (s.expr) n.expr = clone_expr(*s.expr);
+  if (s.other) n.other = clone_expr(*s.other);
+  for (const auto& y : s.yes) n.yes.push_back(clone_stmt(y));
+  for (const auto& y : s.no) n.no.push_back(clone_stmt(y));
+  for (const auto& a : s.list)
+    if (a) n.list.push_back(clone_expr(*a));
+  n.label = s.label;
+  n.line = s.line;
+  n.col = s.col;
+  return n;
+}
+
+void wrap_returns(Stmt& s, const std::string& callee, const Atom* out) {
+  if (s.kind == StmtKind::Return && s.expr) {
+    auto call = std::make_unique<Expr>();
+    call->kind = ExprKind::Call;
+    call->name = callee;
+    call->atom = out;
+    call->line = s.expr->line;
+    call->col = s.expr->col;
+    call->args.push_back(std::move(s.expr));
+    s.expr = std::move(call);
+  }
+  for (Stmt& y : s.yes) wrap_returns(y, callee, out);
+  for (Stmt& y : s.no) wrap_returns(y, callee, out);
+}
+
+const Atom* vec_elem_atom(TypeMap& types, const Atom* atom) {
+  if (!atom || !vec_name(atom->name)) return atom;
+  if (atom->name == "i32x8") return types.find("i32");
+  if (atom->name == "i64x4") return types.find("i64");
+  return types.find("f64");
+}
+
+bool header_path(const std::string& path) {
+  auto ends = [&](const char* e) {
+    size_t n = std::char_traits<char>::length(e);
+    return path.size() >= n && path.compare(path.size() - n, n, e) == 0;
+  };
+  return ends(".h") || ends(".hpp") || ends(".hh") || ends(".c") || ends(".cc") || ends(".cpp") || ends(".cxx");
+}
+
 struct Binder {
   Cursor c;
   TypeMap& types;
@@ -78,6 +143,39 @@ struct Binder {
   std::string current_obj;
   std::vector<std::vector<std::string>> scopes;
   int loop_depth = 0;
+  std::string ns;
+  struct Tpl {
+    std::vector<std::string> params;
+    std::vector<Token> toks;
+  };
+  std::unordered_map<std::string, Tpl> tpls;
+  std::vector<Function>* extras = nullptr;
+  struct ChainRec {
+    std::string param;
+    const Atom* in_atom = nullptr;
+    const Atom* out_atom = nullptr;
+    size_t at = 0;
+  };
+  struct FlowRec {
+    std::string src;
+    std::string dst;
+    std::vector<std::pair<std::string, std::string>> pairs;
+  };
+  std::unordered_map<std::string, ChainRec> chains;
+  std::vector<FlowRec> flows;
+
+  void adopt(Function fn) {
+    if (fn.shape.name.empty()) return;
+    if (fn.abstract_fn && extras) {
+      ChainRec rec;
+      rec.param = fn.chain_param;
+      rec.in_atom = fn.chain_in;
+      rec.out_atom = fn.chain_out;
+      rec.at = extras->size();
+      chains[fn.shape.name] = rec;
+    }
+    if (extras) extras->push_back(std::move(fn));
+  }
 
   void push_scope() { scopes.emplace_back(); }
 
@@ -179,6 +277,8 @@ struct Binder {
   std::unique_ptr<Expr> primary(const Atom* expect);
   std::unique_ptr<Expr> postfix(std::unique_ptr<Expr> node);
   std::unique_ptr<Expr> call_expr(const Atom* expect, bool as_value);
+  void instantiate(const std::string& name, const std::vector<std::string>& atoms);
+  std::unique_ptr<Expr> template_call(const std::string& name, int line, int col, const Atom* expect);
   std::unique_ptr<Expr> assign_rhs(const Atom* expect);
   std::vector<Stmt> block();
   void append_stmt(std::vector<Stmt>& out);
@@ -198,6 +298,19 @@ struct Binder {
     }
     if (left->atom && left->atom->family == Family::Pointer && op.text != "==" && op.text != "!=") {
       throw Fail("bind", "no arithmetic row for a pointer", op.line, op.col);
+    }
+    if (left->atom && left->atom->family == Family::Ternary) {
+      if (op.text != "+" && op.text != "-" && op.text != "==" && op.text != "!=") {
+        throw Fail("bind", "no row for ternary " + op.text, op.line, op.col);
+      }
+    }
+    if (left->atom && vec_name(left->atom->name)) {
+      if (op.text != "+" && op.text != "-" && op.text != "*") {
+        throw Fail("bind", "no row for a vector " + op.text, op.line, op.col);
+      }
+    }
+    if (left->atom && left->atom->name == "rng" && op.text != "==" && op.text != "!=") {
+      throw Fail("bind", "no arithmetic row for rng", op.line, op.col);
     }
     need_same(*left, *right, op);
     auto node = std::make_unique<Expr>();
@@ -383,8 +496,40 @@ struct Binder {
     std::string raw = c.cur().text;
     Token name_tok = c.cur();
     ++c.i;
-    fn.shape.name = method ? current_obj + "." + raw : raw;
-    if (!method && (raw == "threads" || raw == "freemem")) throw Fail("bind", raw + " is a host fact", name_tok.line, name_tok.col);
+    std::string qname = method ? current_obj + "." + raw : (ns.empty() ? raw : ns + "." + raw);
+    if (!method && c.cur().kind == TokenKind::LBracket) {
+      ++c.i;
+      Tpl tpl;
+      for (;;) {
+        if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a type parameter", c.cur().line, c.cur().col);
+        tpl.params.push_back(c.cur().text);
+        ++c.i;
+        if (c.eat(TokenKind::RBracket)) break;
+        c.expect(TokenKind::Comma, ",");
+      }
+      if (tpl.params.empty()) throw Fail("bind", "expected a type parameter", name_tok.line, name_tok.col);
+      int depth = 0;
+      bool saw = false;
+      while (c.cur().kind != TokenKind::End) {
+        Token t = c.cur();
+        tpl.toks.push_back(t);
+        ++c.i;
+        if (t.kind == TokenKind::LBrace) {
+          ++depth;
+          saw = true;
+        }
+        if (t.kind == TokenKind::RBrace) {
+          --depth;
+          if (saw && depth == 0) break;
+        }
+      }
+      if (!saw || depth != 0) throw Fail("bind", "unclosed function", name_tok.line, name_tok.col);
+      if (tpls.count(qname)) throw Fail("bind", "'" + qname + "' is already declared", name_tok.line, name_tok.col);
+      tpls[qname] = std::move(tpl);
+      return fn;
+    }
+    fn.shape.name = qname;
+    if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace")) throw Fail("bind", raw + " is a host fact", name_tok.line, name_tok.col);
     c.expect(TokenKind::KwIn, "in");
     c.expect(TokenKind::LBracket, "[");
     auto saved_locals = locals;
@@ -393,10 +538,37 @@ struct Binder {
     if (!c.eat(TokenKind::RBracket)) {
       for (;;) {
         VarShape var;
-        var.atom = parse_type();
-        if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a parameter name", c.cur().line, c.cur().col);
-        var.name = c.cur().text;
-        ++c.i;
+        if (c.cur().kind == TokenKind::KwFn) {
+          if (!fn.chain_param.empty()) throw Fail("bind", "one function input", c.cur().line, c.cur().col);
+          int line = c.cur().line;
+          int col = c.cur().col;
+          ++c.i;
+          c.expect(TokenKind::LParen, "(");
+          c.expect(TokenKind::KwIn, "in");
+          c.expect(TokenKind::LBracket, "[");
+          const Atom* ina = parse_type();
+          c.expect(TokenKind::RBracket, "]");
+          c.expect(TokenKind::KwOut, "out");
+          c.expect(TokenKind::LBracket, "[");
+          const Atom* outa = parse_type();
+          c.expect(TokenKind::RBracket, "]");
+          c.expect(TokenKind::RParen, ")");
+          if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a parameter name", c.cur().line, c.cur().col);
+          var.name = c.cur().text;
+          ++c.i;
+          var.atom = types.make("fn(" + ina->name + "):" + outa->name, Family::Pointer, 64, "function");
+          fn.chain_param = var.name;
+          fn.chain_at = static_cast<int>(fn.shape.inputs.size());
+          fn.chain_in = ina;
+          fn.chain_out = outa;
+          (void)line;
+          (void)col;
+        } else {
+          var.atom = parse_type();
+          if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a parameter name", c.cur().line, c.cur().col);
+          var.name = c.cur().text;
+          ++c.i;
+        }
         fn.shape.inputs.push_back(var);
         locals[var.name] = var;
         note_decl(var.name);
@@ -407,12 +579,26 @@ struct Binder {
     c.expect(TokenKind::KwOut, "out");
     c.expect(TokenKind::LBracket, "[");
     if (!c.eat(TokenKind::RBracket)) {
-      VarShape out;
-      out.atom = parse_type();
-      out.name = "out";
-      fn.shape.outputs.push_back(out);
-      ret_atom = out.atom;
-      c.expect(TokenKind::RBracket, "]");
+      if (c.cur().kind == TokenKind::Ident && c.cur().text == "here") {
+        if (fn.chain_param.empty() || !fn.chain_out || !fn.chain_in) {
+          throw Fail("bind", "out[here] wants a function input", c.cur().line, c.cur().col);
+        }
+        ++c.i;
+        VarShape out;
+        out.atom = fn.chain_out;
+        out.name = "out";
+        fn.shape.outputs.push_back(out);
+        ret_atom = fn.chain_in;
+        fn.chain = true;
+        c.expect(TokenKind::RBracket, "]");
+      } else {
+        VarShape out;
+        out.atom = parse_type();
+        out.name = "out";
+        fn.shape.outputs.push_back(out);
+        ret_atom = out.atom;
+        c.expect(TokenKind::RBracket, "]");
+      }
     }
     bool ismut = false;
     while (c.cur().kind == TokenKind::At) {
@@ -427,7 +613,11 @@ struct Binder {
       } else if (m == "NoFailTolerance") {
         throw Fail("bind", "@NoFailTolerance is rejected", line, col);
       } else if (m == "gpuparallel") {
-        throw Fail("bind", "@gpuparallel is rejected", line, col);
+        fn.gpu = true;
+      } else if (m == "comptime") {
+        fn.comptime = 1;
+      } else if (m == "compeval") {
+        fn.comptime = 2;
       } else if (m == "divzero") {
         c.expect(TokenKind::LBracket, "[");
         if (c.cur().kind == TokenKind::Number && c.cur().bits == 0) fn.divzero = 1;
@@ -446,6 +636,19 @@ struct Binder {
         fn.require = expr(types.find("bool"));
         if (!fn.require->atom || fn.require->atom->name != "bool") throw Fail("bind", "@require wants a bool", line, col);
         c.expect(TokenKind::RBracket, "]");
+      } else if (m == "jit_hint") {
+        c.expect(TokenKind::LBracket, "[");
+        if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "@jit_hint wants a name", c.cur().line, c.cur().col);
+        if (!fn.jit_hint.empty()) throw Fail("bind", "@jit_hint is already set", line, col);
+        if (c.cur().text != "mul_pow2" && c.cur().text != "ident" && c.cur().text != "bit" && c.cur().text != "mul_small" &&
+            c.cur().text != "shift_fold" && c.cur().text != "induct" && c.cur().text != "all") {
+          throw Fail("bind", "@jit_hint " + c.cur().text + " is not in this stage", c.cur().line, c.cur().col);
+        }
+        fn.jit_hint = c.cur().text;
+        ++c.i;
+        c.expect(TokenKind::RBracket, "]");
+      } else if (m == "vectorize") {
+        fn.vectorize = true;
       } else if (m == "ismutationof") {
         ismut = true;
         skip_pack();
@@ -480,6 +683,7 @@ struct Binder {
     pop_scope();
     locals = std::move(saved_locals);
     ret_atom = nullptr;
+    if (fn.chain) fn.abstract_fn = true;
     return fn;
   }
 
@@ -642,6 +846,55 @@ Stmt Binder::stmt() {
   Stmt st;
   st.line = c.cur().line;
   st.col = c.cur().col;
+  if (c.cur().kind == TokenKind::Ident &&
+      (c.cur().text == "defer" || c.cur().text == "onfail" || c.cur().text == "faildefer")) {
+    std::string which = c.cur().text;
+    ++c.i;
+    if (which == "defer") st.kind = StmtKind::Defer;
+    else if (which == "onfail") st.kind = StmtKind::OnFail;
+    else st.kind = StmtKind::FailDefer;
+    c.expect(TokenKind::LBrace, "{");
+    st.yes = block();
+    c.expect(TokenKind::RBrace, "}");
+    return st;
+  }
+  if (c.eat(TokenKind::KwInitialize)) {
+    st.kind = StmtKind::Init;
+    if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a coroutine", c.cur().line, c.cur().col);
+    std::string name = c.cur().text;
+    int nline = c.cur().line;
+    int ncol = c.cur().col;
+    ++c.i;
+    if (c.cur().kind == TokenKind::Dot) {
+      ++c.i;
+      if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a coroutine", c.cur().line, c.cur().col);
+      name += "." + c.cur().text;
+      ++c.i;
+    }
+    if (!fns.count(name) && !tpls.count(name)) throw Fail("bind", "'" + name + "' is not declared", nline, ncol);
+    if (tpls.count(name)) throw Fail("bind", "initialize wants a function, not a template", nline, ncol);
+    const FnShape& sig = fns[name];
+    if (!sig.inputs.empty()) throw Fail("bind", "a coroutine has no inputs", nline, ncol);
+    if (sig.outputs.size() != 1) throw Fail("bind", "a coroutine returns one value", nline, ncol);
+    st.label = name;
+    c.expect(TokenKind::Semicolon, ";");
+    return st;
+  }
+  if (c.cur().kind == TokenKind::KwPause || c.cur().kind == TokenKind::KwAwait) {
+    ++c.i;
+    st.kind = StmtKind::Pause;
+    if (!ret_atom) throw Fail("bind", "pause wants a result", st.line, st.col);
+    st.expr = expr(ret_atom);
+    if (st.expr->atom != ret_atom) mismatch(st.expr->atom, ret_atom, st.line, st.col, "pause is");
+    c.expect(TokenKind::Semicolon, ";");
+    return st;
+  }
+  if (c.cur().kind == TokenKind::KwResume) {
+    st.kind = StmtKind::CallStmt;
+    st.expr = expr(nullptr);
+    c.expect(TokenKind::Semicolon, ";");
+    return st;
+  }
   if (c.eat(TokenKind::KwReturn)) {
     st.kind = StmtKind::Return;
     if (!ret_atom) {
@@ -721,6 +974,11 @@ Stmt Binder::stmt() {
     st.kind = StmtKind::Do;
     st.expr = expr(types.find("i32"));
     c.expect(TokenKind::RBracket, "]");
+    if (c.cur().kind == TokenKind::At) {
+      if (c.cur().text != "vectorize") throw Fail("bind", "@" + c.cur().text + " is not in this stage", c.cur().line, c.cur().col);
+      st.vectorize = true;
+      ++c.i;
+    }
     bool had_i = locals.count("i") != 0;
     VarShape prev_i;
     if (had_i) prev_i = locals["i"];
@@ -908,6 +1166,7 @@ Stmt Binder::stmt() {
     st.var.name = c.cur().text;
     if (locals.count(st.var.name)) throw Fail("bind", "'" + st.var.name + "' is already declared", c.cur().line, c.cur().col);
     ++c.i;
+    if (vec_name(st.var.atom->name)) st.var.length = vec_lanes(st.var.atom->name);
     if (c.eat(TokenKind::LBracket)) {
       if (c.cur().kind != TokenKind::Number || c.cur().is_float) throw Fail("bind", "array length wants a count", c.cur().line, c.cur().col);
       st.var.length = static_cast<int>(c.cur().bits);
@@ -922,10 +1181,11 @@ Stmt Binder::stmt() {
     if (c.eat(TokenKind::Eq)) {
       if (c.eat(TokenKind::LBrace)) {
         if (!c.eat(TokenKind::RBrace)) {
+          const Atom* elem = vec_name(st.var.atom->name) ? vec_elem_atom(types, st.var.atom) : st.var.atom;
           for (;;) {
-            auto elem = expr(st.var.atom);
-            if (elem->atom != st.var.atom) mismatch(elem->atom, st.var.atom, elem->line, elem->col, "initializer is");
-            st.list.push_back(std::move(elem));
+            auto one = expr(elem);
+            if (one->atom != elem) mismatch(one->atom, elem, one->line, one->col, "initializer is");
+            st.list.push_back(std::move(one));
             if (c.eat(TokenKind::RBrace)) break;
             c.expect(TokenKind::Comma, ",");
           }
@@ -1020,15 +1280,14 @@ std::unique_ptr<Expr> Binder::equality(const Atom* expect) {
     ++c.i;
     if (op.kind == TokenKind::DollarEq || op.kind == TokenKind::NotDollarEq) {
       auto right = relation(nullptr);
-      auto node = std::make_unique<Expr>();
-      node->kind = ExprKind::Bin;
-      node->op = op.kind == TokenKind::DollarEq ? "$=" : "!$=";
-      node->atom = types.find("bool");
-      node->lhs = std::move(left);
-      node->rhs = std::move(right);
-      node->line = op.line;
-      node->col = op.col;
-      left = std::move(node);
+      bool hit = false;
+      if (left->atom && right->atom) {
+        for (const FlowRec& f : flows) {
+          if (f.src == left->atom->name && f.dst == right->atom->name) hit = true;
+        }
+      }
+      bool yes = op.kind == TokenKind::DollarEq ? hit : !hit;
+      left = imm_int(types.find("bool"), yes ? 1 : 0, op.line, op.col);
       continue;
     }
     auto right = relation(left->atom);
@@ -1046,6 +1305,7 @@ std::unique_ptr<Expr> Binder::relation(const Atom* expect) {
     Token op = c.cur();
     ++c.i;
     if (left->atom && left->atom->family == Family::Pointer) throw Fail("bind", "ordered compare of pointers", op.line, op.col);
+    if (left->atom && left->atom->family == Family::Ternary) throw Fail("bind", "ordered compare of ternary", op.line, op.col);
     auto right = shift(left->atom);
     auto node = bin(std::move(left), op, std::move(right));
     node->atom = types.find("bool");
@@ -1112,6 +1372,79 @@ std::unique_ptr<Expr> Binder::power(const Atom* expect) {
     left = bin(std::move(left), op, std::move(right));
   }
   return left;
+}
+
+void Binder::instantiate(const std::string& name, const std::vector<std::string>& atoms) {
+  std::string inst = name;
+  for (const std::string& atom : atoms) inst += "__" + atom;
+  if (fns.count(inst)) return;
+  auto it = tpls.find(name);
+  if (it == tpls.end()) throw Fail("bind", "'" + name + "' is not declared", 0, 0);
+  if (atoms.size() != it->second.params.size()) throw Fail("bind", "template argument count", 0, 0);
+  for (const std::string& atom : atoms) {
+    if (!types.find(atom)) throw Fail("bind", "'" + atom + "' is not a type", 0, 0);
+  }
+  std::vector<Token> toks;
+  Token fnk;
+  fnk.kind = TokenKind::KwFn;
+  fnk.text = "fn";
+  Token nm;
+  nm.kind = TokenKind::Ident;
+  nm.text = inst;
+  toks.push_back(fnk);
+  toks.push_back(nm);
+  for (Token t : it->second.toks) {
+    if (t.kind == TokenKind::Ident) {
+      for (size_t i = 0; i < it->second.params.size(); ++i) {
+        if (t.text == it->second.params[i]) t.text = atoms[i];
+      }
+    }
+    toks.push_back(t);
+  }
+  Token end;
+  end.kind = TokenKind::End;
+  toks.push_back(end);
+  Binder sub{{toks, 0}, types, {}, fns, objs, enums, nullptr, false, {}, {}, 0, {}, {}, nullptr, {}, {}};
+  sub.tpls = tpls;
+  sub.extras = extras;
+  sub.chains = chains;
+  sub.flows = flows;
+  Function got = sub.function(false);
+  FnShape shape = got.shape;
+  if (extras) extras->push_back(std::move(got));
+  fns[shape.name] = shape;
+  for (const auto& kv : sub.fns) {
+    if (!fns.count(kv.first)) fns[kv.first] = kv.second;
+  }
+}
+
+std::unique_ptr<Expr> Binder::template_call(const std::string& name, int line, int col, const Atom* expect) {
+  c.expect(TokenKind::LBracket, "[");
+  std::vector<std::string> atoms;
+  if (!c.eat(TokenKind::RBracket)) {
+    for (;;) {
+      if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a type", c.cur().line, c.cur().col);
+      std::string atom = c.cur().text;
+      int aline = c.cur().line;
+      int acol = c.cur().col;
+      ++c.i;
+      if (!types.find(atom)) throw Fail("bind", "'" + atom + "' is not a type", aline, acol);
+      atoms.push_back(atom);
+      if (c.eat(TokenKind::RBracket)) break;
+      c.expect(TokenKind::Comma, ",");
+    }
+  }
+  if (atoms.empty()) throw Fail("bind", "expected a type", line, col);
+  instantiate(name, atoms);
+  std::string inst = name;
+  for (const std::string& atom : atoms) inst += "__" + atom;
+  Token fake;
+  fake.kind = TokenKind::Ident;
+  fake.text = inst;
+  fake.line = line;
+  fake.col = col;
+  c.toks.insert(c.toks.begin() + static_cast<std::ptrdiff_t>(c.i), fake);
+  return call_expr(expect, true);
 }
 
 std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
@@ -1210,6 +1543,40 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
     node->atom = types.find(name.text == "threads" ? "i32" : "i64");
     return node;
   }
+  if (name.text == "mutate") {
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "mutate wants the parent function", c.cur().line, c.cur().col);
+    }
+    std::string parent = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::Comma, ",");
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "mutate wants the child function", c.cur().line, c.cur().col);
+    }
+    node->op = parent + "\n" + c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
+    if (!as_value) throw Fail("bind", "mutate has a result", name.line, name.col);
+    return node;
+  }
+  if (name.text == "replace") {
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "replace wants the live function", c.cur().line, c.cur().col);
+    }
+    std::string parent = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::Comma, ",");
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "replace wants the new function", c.cur().line, c.cur().col);
+    }
+    node->op = parent + "\n" + c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
+    if (!as_value) throw Fail("bind", "replace has a result", name.line, name.col);
+    return node;
+  }
   if (name.text == "print" || name.text == "min" || name.text == "max" || name.text == "clamp" || name.text == "abs" ||
       name.text == "swap") {
     auto args = loose_args();
@@ -1242,8 +1609,118 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
     }
     return node;
   }
+  if (name.text == "rand" || name.text == "randf" || name.text == "dpbusd" || name.text == "formatconvert") {
+    if (name.text == "randf") {
+      auto eng = expr(types.find("rng"));
+      if (!eng->atom || eng->atom->name != "rng") throw Fail("bind", "randf wants an rng", name.line, name.col);
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("f64");
+      node->args.push_back(std::move(eng));
+      return node;
+    }
+    if (name.text == "formatconvert") {
+      auto src = expr(nullptr);
+      c.expect(TokenKind::RBracket, "]");
+      if (!src->atom || src->atom->family != Family::Object) throw Fail("bind", "formatconvert wants an object", name.line, name.col);
+      const FlowRec* hit = nullptr;
+      for (const FlowRec& f : flows) {
+        if (f.src == src->atom->name) hit = &f;
+      }
+      if (!hit) throw Fail("bind", "no flow for this object", name.line, name.col);
+      auto sit = objs.find(hit->src);
+      auto dit = objs.find(hit->dst);
+      if (sit == objs.end() || dit == objs.end()) throw Fail("bind", "no flow for this object", name.line, name.col);
+      std::string map;
+      for (const FieldInfo& field : dit->second.fields) {
+        int off = -1;
+        for (const auto& pair : hit->pairs) {
+          if (pair.first != field.name) continue;
+          for (const FieldInfo& sf : sit->second.fields) {
+            if (sf.name == pair.second) off = sf.offset;
+          }
+        }
+        if (!map.empty()) map += ",";
+        map += std::to_string(off);
+      }
+      node->op = map;
+      node->atom = dit->second.atom;
+      node->bits = dit->second.fields.size();
+      node->args.push_back(std::move(src));
+      return node;
+    }
+    auto first = expr(name.text == "rand" ? types.find("rng") : types.find("i32"));
+    c.expect(TokenKind::Comma, ",");
+    auto second = expr(types.find("i32"));
+    c.expect(TokenKind::Comma, ",");
+    auto third = expr(name.text == "rand" ? second->atom : types.find("i32"));
+    c.expect(TokenKind::RBracket, "]");
+    if (name.text == "rand") {
+      if (!first->atom || first->atom->name != "rng") throw Fail("bind", "rand wants an rng", name.line, name.col);
+      if (!second->atom || (second->atom->family != Family::SignedInt && second->atom->family != Family::UnsignedInt)) {
+        throw Fail("bind", "rand wants an integer range", name.line, name.col);
+      }
+      if (second->atom != third->atom) mismatch(third->atom, second->atom, third->line, third->col, "argument is");
+      if (second->kind == ExprKind::Imm && third->kind == ExprKind::Imm) {
+        int64_t lo = static_cast<int64_t>(second->bits);
+        int64_t hi = static_cast<int64_t>(third->bits);
+        if (second->atom->family == Family::SignedInt && second->atom->bits < 64) {
+          lo = static_cast<int64_t>(static_cast<int32_t>(second->bits));
+          hi = static_cast<int64_t>(static_cast<int32_t>(third->bits));
+        }
+        if (lo > hi) throw Fail("bind", "rand range", name.line, name.col);
+      }
+      node->atom = second->atom;
+    } else {
+      if (!first->atom || first->atom->name != "i32" || !second->atom || second->atom->name != "i32" || !third->atom ||
+          third->atom->name != "i32") {
+        throw Fail("bind", "dpbusd wants three i32 values", name.line, name.col);
+      }
+      node->atom = types.find("i32");
+    }
+    node->args.push_back(std::move(first));
+    node->args.push_back(std::move(second));
+    node->args.push_back(std::move(third));
+    return node;
+  }
   auto found = fns.find(name.text);
   if (found == fns.end()) throw Fail("bind", "'" + name.text + "' is not declared", name.line, name.col);
+  auto chain = chains.find(name.text);
+  if (chain != chains.end()) {
+    if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "out[here] wants a function", c.cur().line, c.cur().col);
+    std::string callee = c.cur().text;
+    ++c.i;
+    if (c.cur().kind == TokenKind::Dot) {
+      ++c.i;
+      if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "out[here] wants a function", c.cur().line, c.cur().col);
+      callee += "." + c.cur().text;
+      ++c.i;
+    }
+    c.expect(TokenKind::RBracket, "]");
+    auto fit = fns.find(callee);
+    if (fit == fns.end()) throw Fail("bind", "'" + callee + "' is not declared", name.line, name.col);
+    const FnShape& sig = fit->second;
+    if (sig.inputs.size() != 1 || sig.inputs[0].atom != chain->second.in_atom || sig.outputs.size() != 1 ||
+        sig.outputs[0].atom != chain->second.out_atom) {
+      throw Fail("bind", "out[here] function does not match", name.line, name.col);
+    }
+    std::string inst = name.text + "__" + callee;
+    if (!fns.count(inst)) {
+      if (!extras || chain->second.at >= extras->size()) throw Fail("bind", "out[here] wants a function", name.line, name.col);
+      const Function& abs = (*extras)[chain->second.at];
+      Function built;
+      built.shape.name = inst;
+      built.shape.outputs = abs.shape.outputs;
+      for (const Stmt& row : abs.body) {
+        built.body.push_back(clone_stmt(row));
+        wrap_returns(built.body.back(), callee, chain->second.out_atom);
+      }
+      fns[inst] = built.shape;
+      extras->push_back(std::move(built));
+    }
+    node->name = inst;
+    node->atom = chain->second.out_atom;
+    return node;
+  }
   const FnShape& sig = found->second;
   size_t n = 0;
   if (!c.eat(TokenKind::RBracket)) {
@@ -1344,6 +1821,17 @@ std::unique_ptr<Expr> Binder::unary(const Atom* expect) {
     node->col = op.col;
     return node;
   }
+  if (c.cur().kind == TokenKind::Minus && expect && expect->family == Family::Ternary && (c.i + 1 < c.toks.size()) &&
+      c.toks[c.i + 1].kind == TokenKind::Number && !c.toks[c.i + 1].is_float) {
+    ++c.i;
+    auto inner = unary(expect);
+    int n = trit_count(*expect);
+    if (!inner->atom || inner->atom->family != Family::Ternary || n <= 0) {
+      throw Fail("bind", "no row for unary minus of " + (inner->atom ? inner->atom->name : "this value"), inner->line, inner->col);
+    }
+    inner->bits = trit_neg(inner->bits, n, "bind");
+    return inner;
+  }
   if (c.cur().kind == TokenKind::Minus && (c.i + 1 < c.toks.size()) && c.toks[c.i + 1].kind == TokenKind::Number &&
       !c.toks[c.i + 1].is_float) {
     Token op = c.cur();
@@ -1364,6 +1852,15 @@ std::unique_ptr<Expr> Binder::unary(const Atom* expect) {
     Token op = c.cur();
     ++c.i;
     auto inner = unary(expect);
+    if (inner->atom && inner->atom->family == Family::Ternary) {
+      auto node = std::make_unique<Expr>();
+      node->kind = ExprKind::Neg;
+      node->atom = inner->atom;
+      node->lhs = std::move(inner);
+      node->line = op.line;
+      node->col = op.col;
+      return node;
+    }
     if (!inner->atom || (inner->atom->family != Family::SignedInt && inner->atom->name != "f64")) {
       throw Fail("bind", "no row for unary minus of " + (inner->atom ? inner->atom->name : "this value"), op.line, op.col);
     }
@@ -1410,6 +1907,32 @@ std::unique_ptr<Expr> Binder::primary(const Atom* expect) {
     node->col = col;
     return postfix(std::move(node));
   }
+  if (c.cur().kind == TokenKind::KwResume) {
+    int line = c.cur().line;
+    int col = c.cur().col;
+    ++c.i;
+    if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a coroutine", c.cur().line, c.cur().col);
+    std::string name = c.cur().text;
+    ++c.i;
+    if (c.cur().kind == TokenKind::Dot) {
+      ++c.i;
+      if (c.cur().kind != TokenKind::Ident) throw Fail("bind", "expected a coroutine", c.cur().line, c.cur().col);
+      name += "." + c.cur().text;
+      ++c.i;
+    }
+    if (!fns.count(name)) throw Fail("bind", "'" + name + "' is not declared", line, col);
+    const FnShape& sig = fns[name];
+    if (!sig.inputs.empty()) throw Fail("bind", "a coroutine has no inputs", line, col);
+    if (sig.outputs.size() != 1 || !sig.outputs[0].atom) throw Fail("bind", "a coroutine returns one value", line, col);
+    if (c.cur().kind == TokenKind::KwIn) throw Fail("bind", "resume takes no arguments", c.cur().line, c.cur().col);
+    auto node = std::make_unique<Expr>();
+    node->kind = ExprKind::Call;
+    node->name = name;
+    node->atom = sig.outputs[0].atom;
+    node->line = line;
+    node->col = col;
+    return node;
+  }
   if (c.cur().kind == TokenKind::KwStart) {
     int line = c.cur().line;
     int col = c.cur().col;
@@ -1437,10 +1960,17 @@ std::unique_ptr<Expr> Binder::primary(const Atom* expect) {
       node->atom = types.find("f64");
       node->name = c.cur().text;
     } else {
-      const Atom* atom = expect && integer_fits(expect, c.cur().bits) ? expect : types.find("i32");
-      if (!integer_fits(atom, c.cur().bits)) throw Fail("bind", "integer does not fit in " + atom->name, c.cur().line, c.cur().col);
-      node->atom = atom;
-      node->bits = c.cur().bits;
+      if (expect && expect->family == Family::Ternary) {
+        int n = trit_count(*expect);
+        if (n <= 0) throw Fail("bind", "ternary value does not fit", c.cur().line, c.cur().col);
+        node->atom = expect;
+        node->bits = int_to_trit(static_cast<int64_t>(c.cur().bits), n, "bind");
+      } else {
+        const Atom* atom = expect && integer_fits(expect, c.cur().bits) ? expect : types.find("i32");
+        if (!integer_fits(atom, c.cur().bits)) throw Fail("bind", "integer does not fit in " + atom->name, c.cur().line, c.cur().col);
+        node->atom = atom;
+        node->bits = c.cur().bits;
+      }
     }
     ++c.i;
     return postfix(std::move(node));
@@ -1451,6 +1981,55 @@ std::unique_ptr<Expr> Binder::primary(const Atom* expect) {
     return postfix(std::move(node));
   }
   if (c.cur().kind == TokenKind::Ident) {
+    if (c.cur().text == "rng" && c.i + 1 < c.toks.size() && c.toks[c.i + 1].kind == TokenKind::LBracket) {
+      int line = c.cur().line;
+      int col = c.cur().col;
+      ++c.i;
+      c.expect(TokenKind::LBracket, "[");
+      auto seed = expr(types.find("i64"));
+      c.expect(TokenKind::RBracket, "]");
+      if (!seed->atom || (seed->atom->family != Family::SignedInt && seed->atom->family != Family::UnsignedInt)) {
+        throw Fail("bind", "rng wants a seed", line, col);
+      }
+      auto node = std::make_unique<Expr>();
+      node->kind = ExprKind::Call;
+      node->name = "rng";
+      node->atom = types.find("rng");
+      node->line = line;
+      node->col = col;
+      node->args.push_back(std::move(seed));
+      return postfix(std::move(node));
+    }
+    if (tpls.count(c.cur().text) && c.i + 1 < c.toks.size() && c.toks[c.i + 1].kind == TokenKind::LBracket) {
+      std::string tname = c.cur().text;
+      int line = c.cur().line;
+      int col = c.cur().col;
+      ++c.i;
+      return postfix(template_call(tname, line, col, expect));
+    }
+    if (c.i + 3 < c.toks.size() && c.toks[c.i + 1].kind == TokenKind::Dot && c.toks[c.i + 2].kind == TokenKind::Ident &&
+        c.toks[c.i + 3].kind == TokenKind::LBracket) {
+      std::string q = c.cur().text + "." + c.toks[c.i + 2].text;
+      if (tpls.count(q)) {
+        int line = c.cur().line;
+        int col = c.cur().col;
+        c.i += 3;
+        return postfix(template_call(q, line, col, expect));
+      }
+    }
+    if (c.i + 3 < c.toks.size() && c.toks[c.i + 1].kind == TokenKind::Dot && c.toks[c.i + 2].kind == TokenKind::Ident &&
+        c.toks[c.i + 3].kind == TokenKind::KwIn) {
+      std::string q = c.cur().text + "." + c.toks[c.i + 2].text;
+      if (fns.count(q)) {
+        int line = c.cur().line;
+        int col = c.cur().col;
+        c.i += 2;
+        c.toks[c.i].text = q;
+        (void)line;
+        (void)col;
+        return postfix(call_expr(expect, true));
+      }
+    }
     if (c.cur().text == "run" && c.i + 1 < c.toks.size() && c.toks[c.i + 1].kind == TokenKind::Ident) {
       int line = c.cur().line;
       int col = c.cur().col;
@@ -1533,9 +2112,12 @@ std::unique_ptr<Expr> Binder::postfix(std::unique_ptr<Expr> node) {
       auto index = expr(types.find("i32"));
       c.expect(TokenKind::RBracket, "]");
       if (!node->atom) throw Fail("bind", "index wants an array", line, col);
+      const Atom* elem = node->atom;
+      if (vec_name(node->atom->name)) elem = vec_elem_atom(types, node->atom);
+      else if (node->atom->family == Family::Pointer && node->atom->pointee) elem = node->atom->pointee;
       auto next = std::make_unique<Expr>();
       next->kind = ExprKind::Index;
-      next->atom = node->atom->family == Family::Pointer && node->atom->pointee ? node->atom->pointee : node->atom;
+      next->atom = elem;
       next->lhs = std::move(node);
       next->rhs = std::move(index);
       next->line = line;
@@ -1648,22 +2230,31 @@ void dump_expr(std::string& out, const Expr& e) {
   }
 }
 
-std::vector<Token> expand_includes(const std::vector<Token>& in, int depth) {
+std::vector<Token> expand_includes(const std::vector<Token>& in, int depth, std::unordered_set<std::string>& seen) {
   if (depth > 8) throw Fail("bind", "include is too deep", 1, 1);
   std::vector<Token> out;
   for (size_t i = 0; i < in.size();) {
     if (in[i].kind == TokenKind::KwInclude) {
+      if (i + 1 < in.size() && in[i + 1].kind == TokenKind::Ident && in[i + 1].text == "lib") {
+        throw Fail("bind", "include lib is rejected", in[i].line, in[i].col);
+      }
       if (i + 2 >= in.size() || in[i + 1].kind != TokenKind::String) {
         throw Fail("bind", "include wants a string", in[i].line, in[i].col);
       }
       if (in[i + 2].kind != TokenKind::Semicolon) throw Fail("bind", "expected ;", in[i + 2].line, in[i + 2].col);
-      std::ifstream file(in[i + 1].text);
-      if (!file) throw Fail("bind", "cannot read " + in[i + 1].text, in[i].line, in[i].col);
+      const std::string& path = in[i + 1].text;
+      if (header_path(path)) throw Fail("bind", "a header is rejected", in[i].line, in[i].col);
+      if (!seen.insert(path).second) {
+        i += 3;
+        continue;
+      }
+      std::ifstream file(path);
+      if (!file) throw Fail("bind", "cannot read " + path, in[i].line, in[i].col);
       std::ostringstream ss;
       ss << file.rdbuf();
       auto more = tokenize(ss.str());
       if (!more.empty() && more.back().kind == TokenKind::End) more.pop_back();
-      auto expanded = expand_includes(more, depth + 1);
+      auto expanded = expand_includes(more, depth + 1, seen);
       out.insert(out.end(), expanded.begin(), expanded.end());
       i += 3;
     } else {
@@ -1677,14 +2268,49 @@ std::vector<Token> expand_includes(const std::vector<Token>& in, int depth) {
 }  // namespace
 
 Unit bind_unit(const std::vector<Token>& src, TypeMap& types) {
-  auto toks = expand_includes(src, 0);
-  Binder binder{{toks, 0}, types, {}, {}, {}, {}, nullptr, false, {}, {}, 0};
+  std::unordered_set<std::string> seen;
+  auto toks = expand_includes(src, 0, seen);
+  Binder binder{{toks, 0}, types, {}, {}, {}, {}, nullptr, false, {}, {}, 0, {}, {}, nullptr, {}, {}};
   Unit unit;
   unit.atom_i32 = types.find("i32");
   unit.atom_i64 = types.find("i64");
   unit.atom_bool = types.find("bool");
   unit.atom_f64 = types.find("f64");
+  unit.atom_i32x8 = types.find("i32x8");
+  unit.atom_f64x4 = types.find("f64x4");
+  binder.extras = &unit.fns;
   while (binder.c.cur().kind != TokenKind::End) {
+    if (binder.c.cur().kind == TokenKind::Ident && binder.c.cur().text == "flow") {
+      ++binder.c.i;
+      if (binder.c.cur().kind != TokenKind::Ident) throw Fail("bind", "flow wants an object", binder.c.cur().line, binder.c.cur().col);
+      Binder::FlowRec rec;
+      rec.src = binder.c.cur().text;
+      ++binder.c.i;
+      if (binder.c.cur().kind != TokenKind::Ident || binder.c.cur().text != "to") {
+        throw Fail("bind", "flow wants to", binder.c.cur().line, binder.c.cur().col);
+      }
+      ++binder.c.i;
+      if (binder.c.cur().kind != TokenKind::Ident) throw Fail("bind", "flow wants an object", binder.c.cur().line, binder.c.cur().col);
+      rec.dst = binder.c.cur().text;
+      ++binder.c.i;
+      if (!binder.objs.count(rec.src) || !binder.objs.count(rec.dst)) {
+        throw Fail("bind", "flow wants an object", binder.c.cur().line, binder.c.cur().col);
+      }
+      binder.c.expect(TokenKind::LBrace, "{");
+      while (!binder.c.eat(TokenKind::RBrace)) {
+        if (binder.c.cur().kind != TokenKind::Ident) throw Fail("bind", "flow wants a field", binder.c.cur().line, binder.c.cur().col);
+        std::string dest = binder.c.cur().text;
+        ++binder.c.i;
+        binder.c.expect(TokenKind::Eq, "=");
+        if (binder.c.cur().kind != TokenKind::Ident) throw Fail("bind", "flow wants a field", binder.c.cur().line, binder.c.cur().col);
+        std::string src_field = binder.c.cur().text;
+        ++binder.c.i;
+        binder.c.expect(TokenKind::Semicolon, ";");
+        rec.pairs.push_back({dest, src_field});
+      }
+      binder.flows.push_back(std::move(rec));
+      continue;
+    }
     if (binder.c.cur().kind == TokenKind::At && binder.c.cur().text == "globaloptimize") {
       ++binder.c.i;
       binder.skip_pack();
@@ -1692,7 +2318,21 @@ Unit bind_unit(const std::vector<Token>& src, TypeMap& types) {
       continue;
     }
     if (binder.c.cur().kind == TokenKind::KwNamespace) {
-      throw Fail("bind", "namespace is not implemented on either host", binder.c.cur().line, binder.c.cur().col);
+      ++binder.c.i;
+      if (binder.c.cur().kind != TokenKind::Ident) {
+        throw Fail("bind", "a namespace needs a name", binder.c.cur().line, binder.c.cur().col);
+      }
+      if (!binder.ns.empty()) throw Fail("bind", "a namespace does not nest", binder.c.cur().line, binder.c.cur().col);
+      binder.ns = binder.c.cur().text;
+      ++binder.c.i;
+      binder.c.expect(TokenKind::LBrace, "{");
+      while (!binder.c.eat(TokenKind::RBrace)) {
+        if (binder.c.cur().kind == TokenKind::End) throw Fail("bind", "unclosed namespace", binder.c.cur().line, binder.c.cur().col);
+        Function fn = binder.function(false);
+        binder.adopt(std::move(fn));
+      }
+      binder.ns.clear();
+      continue;
     }
     if (binder.c.cur().kind == TokenKind::KwObject) {
       binder.parse_object(unit.fns);
@@ -1702,7 +2342,7 @@ Unit bind_unit(const std::vector<Token>& src, TypeMap& types) {
       binder.parse_enum();
       continue;
     }
-    unit.fns.push_back(binder.function(false));
+    binder.adopt(binder.function(false));
   }
   return unit;
 }
