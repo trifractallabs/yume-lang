@@ -1,0 +1,23 @@
+fn hot in[i32 n] out[i32] @inlined {
+  return n + 1;
+}
+fn hot2 in[i32 n] out[i32] {
+  return n + 2;
+}
+fn main in[] out[i32] {
+  i32 mode = annot in["ram"];
+  i32 a = hot in[3];
+  i32 ok = replace in["hot", "hot2"];
+  i32 mid = hot in[3];
+  i32 kept = flush in[];
+  i32 back = rollback in["hot", 1];
+  i32 b = hot in[3];
+  if mode != 1 { return 1; }
+  if ok != 1 { return 2; }
+  if mid != 5 { return 3; }
+  if kept != 1 { return 4; }
+  if back != 1 { return 5; }
+  if a != 4 { return 6; }
+  if b != 4 { return 7; }
+  return 0;
+}

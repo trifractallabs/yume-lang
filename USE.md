@@ -236,6 +236,52 @@ A `rel` is a handle into one process-wide table. It is not a `T*` and it is not 
 
 `edit in[rel, origin, dest, dir]` rewrites those three fields and returns `i32` `1`. `setstrength`, `setpattern`, and `setkind` write one field. Kind `1` is gated: a write returns `0` and does not change the row. `admit in[rel]` turns a gated row into plain. Kind `2` is sealed. Kind `3` is opaque. A write of either fails, `sealed rel` or `opaque rel`, and `pattern` can still be read. `seal in[rel]` sets kind `2`. A sealed or opaque row is not admitted.
 
+## Live index
+
+Every completed compile rewrites the call index from the bytecode after eval. A live `replace` or `rollback` rewrites it again. The write is a temporary file renamed into place. The whole graph is rebuilt, so a caller's effect follows the new body. It is not patched one edge at a time. A listing does not rebuild it, and machine code is not read back.
+
+The file is a flat dump of a DAG. Each row is an edge in one family: `branch`, `depend`, `use`, or `call`. Nested loops are a tree of hidden spans inside that dump. That tree is the variable depth. It is not a pointer-chased list. A live edit does not splice a node. `replace` and `rollback` rebuild the dump from the bytecode that now runs.
+
+Where the dump is kept is a choice, so a burst of edits does not have to touch the disk.
+
+| where | meaning |
+|---|---|
+| `disk` | `stem.tpth_f`, `stem.tpth_fh`, and `stem.tpth_d` only. This is the default. |
+| `ram` | the same names under `/dev/shm/yume-`, with every character that is not a letter, a digit, or `.` turned into `_`. The stored paths are not written. |
+| `both` | one publish writes the stored file and the ram file. |
+
+`--annot ram`, `--annot disk`, or `--annot both` sets that before the compile. `annot in["ram"]` (or `disk`, or `both`) sets it for later writes in this process and returns `i32` `1`, `0`, or `2`. Anything else is `annot wants ram, disk, or both`. Each publish stamps the same generation on the pair it writes:
+
+```text
+gen 4
+where ram
+```
+
+One writer produces that stamp: the bytecode, then the publish. A lower `gen` is stale. Do not treat it as the program. `flush in[]` writes the stored copies from the bytecode and from the in-memory summary, and returns `1` (`0` when there is no source path). In `ram` mode a later `replace` or `rollback` leaves those stored files where `flush` put them, and the ram `gen` moves ahead. That gap is the stale stored index. It is not a second graph.
+
+`replace` stores the old body and the new body in `file.tpth_s.tpth_fork.git`, on `fn/<name>`, before the native page flips. The subject stays `mutate <name> in N out M rets K`. A second line is `why: replace`. A later change of the same function is a child of that commit. The summary is `stem.tpth_d`, rebuilt from git after each record. One function's section is rebuilt on that function's edit. `--mutate` and `--rollback` rebuild every section.
+
+```text
+<<<diff>>>
+fn name
+commit <hash>
+parent <parents>
+why: replace
+<<<patch>>>
+<unified diff>
+<<<end>>>
+```
+
+The diff text is not loaded back as bytecode. Inside this process the previous body is the `BcFunc` that was installed. After this process is gone, `--rollback` moves the git record only.
+
+`rollback in["name"]` returns `i32` `1` and puts that body back, moves `fn/<name>` to its parent, drops the native page, and rewrites the graph. `rollback in["name", count]` does that `count` times and returns how many steps actually moved. `0` means there was nothing to restore. A new `replace` drops the steps that were undone. The function that is running this call is refused: `rollback of a running function`. `replace` of that same function is `replace of a running function`. `--rollback` only moves every function branch back one commit and prints `rollback N`. It does not change bytecode.
+
+`compare in["a", "b"]` returns `1` when both `fn/` branches exist and their trees differ, and `0` otherwise. It does not check out either branch. The summary gains a section whose line is `why: compare`. A missing branch is `0`, not a failure.
+
+A commit stays alive only while some ref reaches it. Text in a blob does not. Before a branch ref moves, the tip being left behind is made a parent of `refs/heads/oplog`, in the same bare repo. One oplog commit can parent every tip one operation abandoned. A later `git merge-base --is-ancestor <abandoned> refs/heads/oplog` succeeds, so the body is not an orphan for `git gc` to drop. The reflog is also turned on (`core.logAllRefUpdates always`); it is not the thing that keeps the commit. This is not a worktree and it is not Jujutsu. A worktree, or a jj workspace, is another checkout, and that is more disk traffic. jj does not drive git worktrees. A colocated jj repo re-reads every git ref on each command, and that gets slower as the refs grow. The piece worth taking from jj is the operation log: one record of every ref an operation moved, so a selective undo can still see those commits. That record is `refs/heads/oplog`.
+
+`rollback` and `annot` are rejected on every listing: `rollback is a host record`, `annot is a host record`. `replace` has no listing row either.
+
 ## Layout flow
 
 A `flow` is a row from one object to another. It is not a template and it does not monomorphize. It is not the call-atom check. That check is still `.tpth_f`.
@@ -360,6 +406,10 @@ swap in[&a, &b];
 | `as` | A conversion that has a row. |
 | `print` `threads` `freemem` | Host facts. |
 | `replace` | Swaps one `@inlined` function for another of the same shape. Holds exec until the new page is checked. |
+| `rollback` | Restores that body, one step or a count. Host only. |
+| `annot` | Chooses `ram`, `disk`, or `both` for the call index. Host only. |
+| `flush` | Writes the stored index from the bytecode. Host only. |
+| `compare` | `1` when two `fn/` branches differ. Host only. |
 | `rng` `rand` `randf` | The engine, an integer draw, a `f64` draw. |
 | `dpbusd` | One VNNI dot of bytes into an `i32`. |
 | `loadbmp` `loadbytes` `loadfile` `savebmp` `saveArrayAsbmp` | The file operations above. |

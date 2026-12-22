@@ -17,7 +17,7 @@ enum class Op : uint16_t {
   /* SlotAdd is an address plus a slot count. The interpreter adds cells.
      amd64 subtracts bytes (count * 8): the frame grows downward. */
   SlotAdd, Clock, Watch, SaveBmp, LoadBytes, LoadBmp, Mutate, CoReset, Pause,
-  RngNew, Rand, Randf, Dpbusd, Replace, Rel
+  RngNew, Rand, Randf, Dpbusd, Replace, Rel, Rollback, Annot
 };
 
 /* Slot flags. Tracked scalars can be absent. Ephemeral becomes empty after one read. */
@@ -100,10 +100,10 @@ std::string dump_program(const Program& prog);
 /* CPU oracle. It runs the bytecode. It does not select instructions.
    active may be null. When it is set, call counts and caller edges are recorded.
    printed is set when the program printed, so the driver does not also print `result`. */
-int64_t interpret(const Program& prog, const std::string& entry, Active* active = nullptr, std::string* jit_log = nullptr,
+int64_t interpret(Program& prog, const std::string& entry, Active* active = nullptr, std::string* jit_log = nullptr,
                   bool* printed = nullptr, const std::string& fork_src = "");
 /* One call, fresh cells. Used to compare two bodies on the same inputs. */
-int64_t call_value(const Program& prog, uint32_t fn, const std::vector<uint64_t>& args);
+int64_t call_value(Program& prog, uint32_t fn, const std::vector<uint64_t>& args);
 std::string active_report(const Program& prog, const Active& active);
 
 }  // namespace tp

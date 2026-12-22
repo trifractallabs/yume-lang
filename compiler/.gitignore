@@ -1,1 +1,5 @@
 tpcc
+*.o
+tests/*.tpth_f
+tests/*.tpth_fh
+tests/*.tpth_d

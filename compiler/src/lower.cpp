@@ -940,6 +940,34 @@ struct Lowerer {
           put(in);
           return dst;
         }
+        if (e.name == "rollback") {
+          uint32_t dst = fresh("rollback");
+          Insn in;
+          in.op = Op::Rollback;
+          in.atom = unit->atom_i32;
+          in.dst = dst;
+          in.note = e.op;
+          in.line = e.line;
+          if (!e.args.empty() && e.args[0]) {
+            in.imm = 1;
+            in.lhs = emit_expr(*e.args[0]);
+          }
+          put(in);
+          return dst;
+        }
+        if (e.name == "annot" || e.name == "flush" || e.name == "compare") {
+          uint32_t dst = fresh(e.name);
+          Insn in;
+          in.op = Op::Annot;
+          in.atom = unit->atom_i32;
+          in.dst = dst;
+          in.line = e.line;
+          in.note = e.op;
+          if (e.name == "flush") in.imm = 1;
+          else if (e.name == "compare") in.imm = 2;
+          put(in);
+          return dst;
+        }
         if (e.name == "ref" || e.name == "link" || e.name == "origin" || e.name == "dest" || e.name == "dir" ||
             e.name == "strength" || e.name == "pattern" || e.name == "kind" || e.name == "walk" || e.name == "edit" ||
             e.name == "seal" || e.name == "setstrength" || e.name == "setpattern" || e.name == "setkind" ||
@@ -1971,7 +1999,8 @@ struct Lowerer {
     if (src.gpu) {
       for (const Insn& in : fn.code) {
         if (in.op == Op::Br || in.op == Op::Jmp || in.op == Op::BrRange || in.op == Op::Call || in.op == Op::Pause ||
-            in.op == Op::Fork || in.op == Op::Start || in.op == Op::Trap || in.op == Op::Rel) {
+            in.op == Op::Fork || in.op == Op::Start || in.op == Op::Trap || in.op == Op::Rel || in.op == Op::Rollback ||
+            in.op == Op::Annot) {
           throw Fail("bytecode", "a @gpuparallel function is uniform", in.line, 0);
         }
       }
@@ -2005,6 +2034,8 @@ struct Lowerer {
         else if (in.op == Op::Mutate) why = "mutate";
         else if (in.op == Op::Replace) why = "replace";
         else if (in.op == Op::Rel) why = "rel";
+        else if (in.op == Op::Rollback) why = "rollback";
+        else if (in.op == Op::Annot) why = "annot";
         else if (in.op == Op::Addr || in.op == Op::Load || in.op == Op::Store) why = "pointer";
       }
       if (!why.empty()) throw Fail("bytecode", "@inlined function is not pure (" + why + ")", src.body.empty() ? 0 : src.body[0].line, 0);

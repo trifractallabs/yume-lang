@@ -51,6 +51,9 @@ The front end is the same one the compiler uses: tokenize, bind against the type
 | `fork` `start` `finish` `run` `@parallel[n]` | yes. A pure worker (one `i32` in, one `f64` out, no shared cell in it or its callees) with a count above 1 runs on threads. The sum is lane order `0 .. count-1`. A count outside `1 .. 64` is `lane count is outside 1 .. 64`. Any other worker runs one lane after another on this thread. |
 | `rng` `rand` `randf` | yes. `mt19937_64`. A copy clones the engine. `rand` is unbiased. `lo > hi` is `rand range`. |
 | `rel` | yes. Same table as the amd64 listing. A copy names the same row. |
+| `replace` | yes. Same shape, `@inlined` only. The fork is recorded before the page flips. The new body is installed, then `.tpth_f` is rebuilt. |
+| `rollback` | yes. `rollback in["name"]` restores the installed bytecode, moves `fn/<name>` to its parent, and drops the native page. `rollback in["name", count]` returns how many steps moved. `0` when there is nothing to restore. `--rollback` prints `rollback N` and does not restore bytecode. The abandoned tip stays reachable from `refs/heads/oplog`. |
+| `annot` `flush` `compare` | yes. `annot` selects ram, disk, or both. `flush` writes the stored index. `compare` is `1` when two function branches differ. Ram files live under `/dev/shm/yume-`. |
 | `dpbusd` | yes. One dword, unsigned byte times signed byte, added to the accumulator. No VNNI is `this cpu has no vnni`. |
 | `@comptime` `@compeval` | yes. A constant non-float call folds. `@compeval` of a non-constant is `compeval wants constants`. |
 | `defer` `onfail` `faildefer` | yes. `defer` runs before the returned expression is read, last deferred first. `onfail` catches `@require`. `faildefer` runs only on that path. Division by zero is not caught. |

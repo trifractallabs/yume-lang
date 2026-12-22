@@ -96,6 +96,26 @@ test: tpcc
 	grep -q '<<<---------break----->>>' tests/loop.tpth_fh
 	grep -q '<<<attri_annot>>>' tests/loop.tpth_fh
 	rm -f tests/loop.tpth_f tests/loop.tpth_fh
+	rm -f tests/add.tpth_f tests/add.tpth_fh /dev/shm/yume-tests_add.tpth_f /dev/shm/yume-tests_add.tpth_fh
+	./tpcc --annot disk --flow tests/add.tpth_s
+	test -f tests/add.tpth_f
+	test ! -e /dev/shm/yume-tests_add.tpth_f
+	grep -q '^where disk' tests/add.tpth_f
+	rm -f tests/add.tpth_f tests/add.tpth_fh
+	rm -f /dev/shm/yume-tests_loop.tpth_f /dev/shm/yume-tests_loop.tpth_fh
+	./tpcc --annot ram --flow tests/loop.tpth_s
+	test ! -e tests/loop.tpth_f
+	test ! -e tests/loop.tpth_fh
+	grep -q '^where ram' /dev/shm/yume-tests_loop.tpth_f
+	grep -q '^where ram' /dev/shm/yume-tests_loop.tpth_fh
+	grep -q 'branch.bool_false' /dev/shm/yume-tests_loop.tpth_fh
+	grep -q '<<<start_flow_annot>>>' /dev/shm/yume-tests_loop.tpth_f
+	rm -f /dev/shm/yume-tests_loop.tpth_f /dev/shm/yume-tests_loop.tpth_fh
+	./tpcc --annot both --flow tests/add.tpth_s
+	grep -q '^where disk' tests/add.tpth_f
+	grep -q '^where ram' /dev/shm/yume-tests_add.tpth_f
+	dgen=$$(awk 'NR==1 && $$1=="gen" { print $$2; exit }' tests/add.tpth_f); rgen=$$(awk 'NR==1 && $$1=="gen" { print $$2; exit }' /dev/shm/yume-tests_add.tpth_f); test -n "$$dgen"; test "$$dgen" = "$$rgen"
+	rm -f tests/add.tpth_f tests/add.tpth_fh /dev/shm/yume-tests_add.tpth_f /dev/shm/yume-tests_add.tpth_fh
 	./tpcc --flow tests/call.tpth_s
 	grep -q 'call.call' tests/call.tpth_fh
 	grep -q 'effect pure' tests/call.tpth_fh
@@ -299,9 +319,58 @@ test: tpcc
 	grep -q 'jit sum_n run=cpu reason=scalar gpu-ops=yes dirty=- jit-fn=- check=-' /tmp/tpcc_jit.out
 	grep -qx 'result 0' /tmp/tpcc_jit.out || grep -q '^result 0$$' /tmp/tpcc_jit.out
 	awk '/^jit sum_n / { for (i = 1; i <= NF; i++) if ($$i ~ /^interp_us=/) interp = substr($$i, 11) } /^jit hot / { for (i = 1; i <= NF; i++) if ($$i ~ /^native_us=/) native = substr($$i, 11) } END { if (native+0 <= 0 || interp+0 <= native+0) exit 1 }' /tmp/tpcc_jit.out
+	rm -rf tests/jitround.tpth_s.tpth_fork.git
+	rm -f tests/jitround.tpth_d tests/jitround.tpth_f tests/jitround.tpth_fh
 	./tpcc --jit tests/jitround.tpth_s >/tmp/tpcc_jitround.out
 	grep -q 'jit hot .*dirty=yes jit-fn=yes check=same hook=replace warn=1' /tmp/tpcc_jitround.out
 	grep -qx 'result 0' /tmp/tpcc_jitround.out
+	grep -q 'why: replace' tests/jitround.tpth_d
+	grep -q 'imm 2' tests/jitround.tpth_d
+	grep -q '<<<start_flow_annot>>>' tests/jitround.tpth_f
+	set -e; tip=$$(git --git-dir=tests/jitround.tpth_s.tpth_fork.git rev-parse refs/heads/fn/hot); ./tpcc --rollback tests/jitround.tpth_s | grep -qx 'rollback 1'; if grep -q 'why: replace' tests/jitround.tpth_d; then echo 'rollback left the summary'; exit 1; fi; git --git-dir=tests/jitround.tpth_s.tpth_fork.git merge-base --is-ancestor $$tip refs/heads/oplog
+	rm -rf tests/jitround.tpth_s.tpth_fork.git
+	rm -f tests/jitround.tpth_d tests/jitround.tpth_f tests/jitround.tpth_fh
+	./tpcc --run tests/undor.tpth_s | grep -qx 'result 0'
+	test -f tests/undor.tpth_d
+	if grep -q 'why: replace' tests/undor.tpth_d; then echo 'rolled back diff stayed'; exit 1; fi
+	awk '/^fn [0-9]+ hot / { hot = 1; next } /^fn / { hot = 0 } hot && /branch\.bool_false/ { found = 1 } END { exit found ? 1 : 0 }' tests/undor.tpth_fh
+	if ./tpcc --asm /tmp/tpcc_undor.s tests/rollhost.tpth_s >/tmp/tpcc_undor.err 2>&1; then echo 'listing accepted rollback'; exit 1; fi
+	grep -q 'rollback is a host record' /tmp/tpcc_undor.err
+	rm -rf tests/undor.tpth_s.tpth_fork.git
+	rm -f tests/undor.tpth_d tests/undor.tpth_f tests/undor.tpth_fh /tmp/tpcc_undor.s
+	rm -rf tests/annot.tpth_s.tpth_fork.git
+	rm -f tests/annot.tpth_d tests/annot.tpth_f tests/annot.tpth_fh
+	rm -f /dev/shm/yume-tests_annot.tpth_d /dev/shm/yume-tests_annot.tpth_f /dev/shm/yume-tests_annot.tpth_fh
+	./tpcc --annot ram --run tests/annot.tpth_s | grep -qx 'result 0'
+	test -f tests/annot.tpth_f
+	grep -q '^where disk' tests/annot.tpth_f
+	grep -q '^where ram' /dev/shm/yume-tests_annot.tpth_f
+	grep -q '<<<start_flow_annot>>>' tests/annot.tpth_f
+	grep -q 'why: replace' tests/annot.tpth_d
+	if grep -q 'why: replace' /dev/shm/yume-tests_annot.tpth_d; then echo 'ram summary kept a rolled-back why'; exit 1; fi
+	dgen=$$(awk 'NR==1 && $$1=="gen" { print $$2; exit }' tests/annot.tpth_f); rgen=$$(awk 'NR==1 && $$1=="gen" { print $$2; exit }' /dev/shm/yume-tests_annot.tpth_f); test -n "$$dgen"; test "$$rgen" -gt "$$dgen"
+	rm -rf tests/annot.tpth_s.tpth_fork.git
+	rm -f tests/annot.tpth_d tests/annot.tpth_f tests/annot.tpth_fh
+	rm -f /dev/shm/yume-tests_annot.tpth_d /dev/shm/yume-tests_annot.tpth_f /dev/shm/yume-tests_annot.tpth_fh
+	rm -rf tests/cmp.tpth_s.tpth_fork.git
+	rm -f tests/cmp.tpth_d tests/cmp.tpth_f tests/cmp.tpth_fh
+	./tpcc --run tests/cmp.tpth_s | grep -qx 'result 0'
+	grep -q 'why: compare' tests/cmp.tpth_d
+	if git --git-dir=tests/cmp.tpth_s.tpth_fork.git log --format=%s refs/heads/fn/p | grep -q 'mutate p'; then echo 'rolled-back branch still carries the body'; exit 1; fi
+	git --git-dir=tests/cmp.tpth_s.tpth_fork.git log --format=%s refs/heads/oplog | grep -q 'mutate p'
+	git --git-dir=tests/cmp.tpth_s.tpth_fork.git log --format=%s refs/heads/fn/q | grep -q 'mutate q'
+	rm -rf tests/cmp.tpth_s.tpth_fork.git
+	rm -f tests/cmp.tpth_d tests/cmp.tpth_f tests/cmp.tpth_fh
+	rm -rf tests/steps.tpth_s.tpth_fork.git
+	rm -f tests/steps.tpth_d tests/steps.tpth_f tests/steps.tpth_fh
+	./tpcc --run tests/steps.tpth_s | grep -qx 'result 0'
+	if git --git-dir=tests/steps.tpth_s.tpth_fork.git log --format=%s refs/heads/fn/hot | grep -q 'mutate hot'; then echo 'two rollbacks left a mutate on the branch'; exit 1; fi
+	git --git-dir=tests/steps.tpth_s.tpth_fork.git log --format=%s refs/heads/oplog | grep -q 'mutate hot'
+	rm -rf tests/steps.tpth_s.tpth_fork.git
+	rm -f tests/steps.tpth_d tests/steps.tpth_f tests/steps.tpth_fh
+	if ./tpcc --asm /tmp/tpcc_annothost.s tests/annothost.tpth_s >/tmp/tpcc_annothost.err 2>&1; then echo 'listing accepted annot'; exit 1; fi
+	grep -q 'annot is a host record' /tmp/tpcc_annothost.err
+	rm -f /tmp/tpcc_annothost.s
 	if ./tpcc --jit tests/jitreplbad.tpth_s >/tmp/tpcc_jitreplbad.err 2>&1; then echo 'a different shape was accepted'; exit 1; fi
 	grep -q 'replace wants the same shape' /tmp/tpcc_jitreplbad.err
 	./tpcc --run tests/mix.tpth_s | grep -qx 'result 0'

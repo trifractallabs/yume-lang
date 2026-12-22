@@ -1,0 +1,7 @@
+fn hot in[i32 n] out[i32] @inlined {
+  return n;
+}
+fn main in[] out[i32] {
+  i32 n = rollback in["hot"];
+  return n;
+}

@@ -1,0 +1,18 @@
+fn hot in[i32 n] out[i32] @inlined {
+  return n + 1;
+}
+fn hot2 in[i32 n] out[i32] {
+  if n == 0 { return 0; }
+  return n + 2;
+}
+fn main in[] out[i32] {
+  i32 a = hot in[3];
+  i32 ok = replace in["hot", "hot2"];
+  i32 back = rollback in["hot"];
+  i32 b = hot in[3];
+  if ok != 1 { return 1; }
+  if back != 1 { return 2; }
+  if a != 4 { return 3; }
+  if b != 4 { return 4; }
+  return 0;
+}

@@ -1,0 +1,29 @@
+fn p in[i32 n] out[i32] @inlined {
+  return n + 1;
+}
+fn q in[i32 n] out[i32] @inlined {
+  return n + 1;
+}
+fn p2 in[i32 n] out[i32] {
+  return n + 2;
+}
+fn q2 in[i32 n] out[i32] {
+  return n + 3;
+}
+fn main in[] out[i32] {
+  i32 a = replace in["p", "p2"];
+  i32 b = replace in["q", "q2"];
+  i32 diff = compare in["p", "q"];
+  i32 same = compare in["p", "p"];
+  i32 back = rollback in["p"];
+  i32 pv = p in[3];
+  i32 qv = q in[3];
+  if a != 1 { return 1; }
+  if b != 1 { return 2; }
+  if diff != 1 { return 3; }
+  if same != 0 { return 4; }
+  if back != 1 { return 5; }
+  if pv != 4 { return 6; }
+  if qv != 6 { return 7; }
+  return 0;
+}

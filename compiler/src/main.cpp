@@ -44,6 +44,7 @@ int main(int argc, char** argv) {
   bool do_run = false;
   bool do_active = false;
   bool do_jit = false;
+  bool do_rollback = false;
   bool do_emit = false;
   tp::Target target = tp::Target::Amd64;
   std::string out_path;
@@ -74,6 +75,17 @@ int main(int argc, char** argv) {
     } else if (arg == "--jit") {
       do_run = true;
       do_jit = true;
+    } else if (arg == "--rollback") {
+      do_rollback = true;
+    } else if (arg == "--annot") {
+      if (i + 1 >= argc) {
+        std::cerr << "stage: load\nwhy: --annot needs ram, disk, or both\n";
+        return 1;
+      }
+      if (!tp::set_annot_where(argv[++i])) {
+        std::cerr << "stage: load\nwhy: --annot needs ram, disk, or both\n";
+        return 1;
+      }
     } else if (arg == "--asm" || arg == "--target") {
       do_emit = true;
       if (arg == "--target") {
@@ -104,7 +116,7 @@ int main(int argc, char** argv) {
     }
   }
   if (file.empty()) {
-    std::cerr << "usage: tpcc [--dump] [--flow] [--mutate] [--rewrite] [--run] [--active] [--jit] [--asm out.s | --target amd64|arm64|cpp|spirv out] file.tpth_s\n";
+    std::cerr << "usage: tpcc [--dump] [--flow] [--mutate] [--rewrite] [--rollback] [--annot ram|disk|both] [--run] [--active] [--jit] [--asm out.s | --target amd64|arm64|cpp|spirv out] file.tpth_s\n";
     return 2;
   }
 
@@ -132,7 +144,7 @@ int main(int argc, char** argv) {
           }
           std::cout << tp::dump_pointer_kinds();
         }
-        if (dump_tokens && !dump_bind && !dump_bc && !do_flow && !do_run && !do_emit && !dump_types) return 0;
+        if (dump_tokens && !dump_bind && !dump_bc && !do_flow && !do_run && !do_emit && !do_rollback && !dump_types) return 0;
         phase = Phase::Bind;
         [[fallthrough]];
       case Phase::Bind:
@@ -151,11 +163,15 @@ int main(int argc, char** argv) {
         prog = std::move(ev.prog);
         if (do_mutate) tp::write_forks(before, prog, file);
         if (do_rewrite) tp::apply_rewrites(prog, file);
+        tp::write_flow(prog, file);
+        if (do_rollback) {
+          int n = tp::rollback_all(file);
+          std::cout << "rollback " << n << "\n";
+        }
         if (dump_bc) {
           std::cout << ev.report;
           std::cout << tp::dump_program(prog);
         }
-        if (do_flow) tp::write_flow(prog, file);
         phase = do_emit ? Phase::Assemble : Phase::Interpret;
         if (!do_run && !do_emit) return 0;
         [[fallthrough]];

@@ -26,7 +26,7 @@ bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
     if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
         in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
         in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate || in.op == Op::Replace ||
-        in.op == Op::CoReset || in.op == Op::Rel)
+        in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::CoReset || in.op == Op::Rel)
       return true;
   }
   return false;
@@ -1318,6 +1318,10 @@ std::string emit_amd64(const Program& prog) {
           throw Fail("amd64", "mutate is a host fork", in.line, 0);
         case Op::Replace:
           throw Fail("amd64", "replace is a jit hook", in.line, 0);
+        case Op::Rollback:
+          throw Fail("amd64", "rollback is a host record", in.line, 0);
+        case Op::Annot:
+          throw Fail("amd64", "annot is a host record", in.line, 0);
         case Op::Addr:
           out += "    lea " + slot(in.lhs) + ", %rax\n    mov %rax, " + slot(in.dst) + "\n";
           break;

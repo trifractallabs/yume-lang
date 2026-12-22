@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -16,6 +17,16 @@
 
 namespace tp {
 namespace {
+
+AnnotWhere g_where = AnnotWhere::Disk;
+int g_gen = 0;
+
+void spit_file(const std::string& path, const std::string& text) {
+  std::ofstream out(path);
+  if (!out) throw Fail("flow", "cannot write " + path, 0, 0);
+  out << text;
+  if (!out) throw Fail("flow", "cannot write " + path, 0, 0);
+}
 
 constexpr int32_t kBranch = 1;
 constexpr int32_t kDepend = 2;
@@ -232,10 +243,14 @@ void reads_of(const Insn& in, uint32_t n, std::vector<int32_t>& out) {
     case Op::Freemem:
     case Op::Mutate:
     case Op::Replace:
+    case Op::Annot:
     case Op::Trap:
     case Op::Start:
     case Op::Clock:
     case Op::CoReset:
+      break;
+    case Op::Rollback:
+      if (in.imm == 1) push_slot(out, in.lhs, n);
       break;
     case Op::Pause:
       push_slot(out, in.lhs, n);
@@ -296,6 +311,8 @@ int32_t write_of(const Insn& in, uint32_t n) {
     case Op::Freemem:
     case Op::Mutate:
     case Op::Replace:
+    case Op::Rollback:
+    case Op::Annot:
     case Op::Addr:
     case Op::Load:
     case Op::Start:
@@ -346,6 +363,8 @@ bool host_effect(Op op) {
     case Op::Freemem:
     case Op::Mutate:
     case Op::Replace:
+    case Op::Rollback:
+    case Op::Annot:
     case Op::Rel:
     case Op::Trap:
     case Op::StaticInit:
@@ -1456,18 +1475,30 @@ std::string bytes_of(const std::vector<uint8_t>& rec) {
   return o.str();
 }
 
+/* A loop is a hidden function. Its instructions still live in the owner. */
+const BcFunc* caller_of(const Program& prog, const Flow& f, int32_t fn) {
+  if (fn < 0) return nullptr;
+  int32_t src = fn;
+  if (fn < static_cast<int32_t>(f.fns.size()) && f.fns[static_cast<size_t>(fn)].hidden) src = f.fns[static_cast<size_t>(fn)].owner;
+  if (src < 0 || src >= static_cast<int32_t>(prog.fns.size())) return nullptr;
+  return &prog.fns[static_cast<size_t>(src)];
+}
+
 std::string dump_attr_f(const Program& prog, const Flow& f) {
   std::vector<std::vector<uint8_t>> rows;
   marks_of(prog, rows);
   for (const CallA& row : f.call) {
+    if (row.edge < 0 || static_cast<size_t>(row.edge) >= f.edges.size()) continue;
     const Edge& e = f.edges[static_cast<size_t>(row.edge)];
-    const Insn& in = prog.fns[static_cast<size_t>(e.fn)].code[static_cast<size_t>(row.insn)];
+    const BcFunc* caller = caller_of(prog, f, e.fn);
+    if (!caller || row.insn < 0 || static_cast<size_t>(row.insn) >= caller->code.size()) continue;
+    const Insn& in = caller->code[static_cast<size_t>(row.insn)];
     std::vector<uint32_t> args = in.args;
     uint16_t recv = kNoSlot;
     if (e.kind == kCallMethod && !args.empty()) {
       recv = static_cast<uint16_t>(args[0]);
       args.erase(args.begin());
-    } else if (in.op == Op::Fork && in.lhs < prog.fns[static_cast<size_t>(e.fn)].nslots) {
+    } else if (in.op == Op::Fork && in.lhs < caller->nslots) {
       args.insert(args.begin(), in.lhs);
     }
     std::vector<uint8_t> rec;
@@ -1516,15 +1547,17 @@ std::string dump_attr_h(const Program& prog, const Flow& f) {
     }
   }
   for (const CallA& row : f.call) {
+    if (row.edge < 0 || static_cast<size_t>(row.edge) >= f.edges.size()) continue;
     const Edge& e = f.edges[static_cast<size_t>(row.edge)];
-    const BcFunc& caller = prog.fns[static_cast<size_t>(e.fn)];
-    const Insn& in = caller.code[static_cast<size_t>(row.insn)];
+    const BcFunc* caller = caller_of(prog, f, e.fn);
+    if (!caller || row.insn < 0 || static_cast<size_t>(row.insn) >= caller->code.size()) continue;
+    const Insn& in = caller->code[static_cast<size_t>(row.insn)];
     std::vector<uint32_t> args = in.args;
     int32_t recv = -1;
     if (e.kind == kCallMethod && !args.empty()) {
       recv = static_cast<int32_t>(args[0]);
       args.erase(args.begin());
-    } else if (in.op == Op::Fork && in.lhs < caller.nslots) {
+    } else if (in.op == Op::Fork && in.lhs < caller->nslots) {
       args.insert(args.begin(), in.lhs);
     }
     o << "@call ann " << row.ann << " kind " << call_name(e.kind) << " recv " << slot_word(prog, f, e.fn, recv) << " args";
@@ -1552,17 +1585,83 @@ std::string frame(const std::string& flow, const std::string& attr) {
 
 }  // namespace
 
-void write_flow(const Program& prog, const std::string& source_path) {
+bool set_annot_where(const std::string& name) {
+  if (name == "disk") {
+    g_where = AnnotWhere::Disk;
+    return true;
+  }
+  if (name == "ram") {
+    g_where = AnnotWhere::Ram;
+    return true;
+  }
+  if (name == "both") {
+    g_where = AnnotWhere::Both;
+    return true;
+  }
+  return false;
+}
+
+AnnotWhere annot_where() { return g_where; }
+
+std::string ram_path_for(const std::string& stored) {
+  std::string name = "yume-";
+  for (unsigned char c : stored) {
+    bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.';
+    name += ok ? static_cast<char>(c) : '_';
+  }
+  return "/dev/shm/" + name;
+}
+
+void publish_text(const std::string& stored, const std::string& text, bool force_disk) {
+  int gen = ++g_gen;
+  auto stamped = [&](const char* place) {
+    return "gen " + std::to_string(gen) + "\nwhere " + place + "\n" + text;
+  };
+  bool disk = force_disk || g_where != AnnotWhere::Ram;
+  bool ram = g_where != AnnotWhere::Disk;
+  if (disk) {
+    spit_file(stored + ".tmp", stamped("disk"));
+    std::filesystem::rename(stored + ".tmp", stored);
+  }
+  if (ram) {
+    std::string ram_path = ram_path_for(stored);
+    spit_file(ram_path + ".tmp", stamped("ram"));
+    std::filesystem::rename(ram_path + ".tmp", ram_path);
+  }
+}
+
+void write_flow_at(const Program& prog, const std::string& source_path, bool force_disk) {
+  if (source_path.empty()) return;
   Flow f = build(prog);
   const std::string stem = stem_of(source_path);
   const std::string path_f = stem + ".tpth_f";
   const std::string path_h = stem + ".tpth_fh";
-  std::ofstream out_f(path_f);
-  if (!out_f) throw Fail("flow", "cannot write " + path_f, 0, 0);
-  out_f << frame(dump_f(prog, f), dump_attr_f(prog, f));
-  std::ofstream out_h(path_h);
-  if (!out_h) throw Fail("flow", "cannot write " + path_h, 0, 0);
-  out_h << frame(dump_h(prog, f), dump_attr_h(prog, f));
+  const std::string body_f = frame(dump_f(prog, f), dump_attr_f(prog, f));
+  const std::string body_h = frame(dump_h(prog, f), dump_attr_h(prog, f));
+  int gen = ++g_gen;
+  auto stamped = [&](const char* place, const std::string& body) {
+    return "gen " + std::to_string(gen) + "\nwhere " + place + "\n" + body;
+  };
+  bool disk = force_disk || g_where != AnnotWhere::Ram;
+  bool ram = g_where != AnnotWhere::Disk;
+  if (disk) {
+    spit_file(path_f + ".tmp", stamped("disk", body_f));
+    spit_file(path_h + ".tmp", stamped("disk", body_h));
+    std::filesystem::rename(path_f + ".tmp", path_f);
+    std::filesystem::rename(path_h + ".tmp", path_h);
+  }
+  if (ram) {
+    std::string rf = ram_path_for(path_f);
+    std::string rh = ram_path_for(path_h);
+    spit_file(rf + ".tmp", stamped("ram", body_f));
+    spit_file(rh + ".tmp", stamped("ram", body_h));
+    std::filesystem::rename(rf + ".tmp", rf);
+    std::filesystem::rename(rh + ".tmp", rh);
+  }
 }
+
+void write_flow(const Program& prog, const std::string& source_path) { write_flow_at(prog, source_path, false); }
+
+void write_flow_stored(const Program& prog, const std::string& source_path) { write_flow_at(prog, source_path, true); }
 
 }  // namespace tp

@@ -2,6 +2,7 @@
 #include "tp/bytecode.hpp"
 #include "tp/jit.hpp"
 #include "tp/mutate.hpp"
+#include "tp/flow.hpp"
 #include "tp/vec.hpp"
 
 #include <algorithm>
@@ -333,7 +334,7 @@ bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
     if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
         in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
         in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate ||
-        in.op == Op::Replace || in.op == Op::CoReset || in.op == Op::Rel) {
+        in.op == Op::Replace || in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::CoReset || in.op == Op::Rel) {
       return true;
     }
   }
@@ -349,7 +350,7 @@ bool lane_private(const Program& prog, int idx) {
   return !shares_cells(prog, idx, seen);
 }
 
-uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit,
+uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit,
                 const std::string& fork_src) {
   const BcFunc& fn = (jit && index >= 0 && static_cast<size_t>(index) < jit->slot.size() && jit->slot[static_cast<size_t>(index)].body)
                          ? *jit->slot[static_cast<size_t>(index)].body
@@ -572,15 +573,27 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         if (!same(dst.shape.inputs, src.shape.inputs) || !same(dst.shape.outputs, src.shape.outputs)) {
           throw Fail("interpret", "replace wants the same shape", in.line, 0);
         }
+        if (parent == index) throw Fail("interpret", "replace of a running function", in.line, 0);
         jit_hook(*jit, parent);
         std::vector<uint64_t> probe(src.shape.inputs.size(), 0);
         uint64_t oracle = run_fn(prog, child, probe, index, active, mem, jit, fork_src);
+        int recorded = 0;
+        if (!fork_src.empty()) {
+          recorded = fork_live(prog, static_cast<uint32_t>(parent), static_cast<uint32_t>(child), fork_src, "replace", false);
+        }
         BcFunc body = src;
         body.shape.name = dst.shape.name;
         body.shape.inputs = dst.shape.inputs;
         body.shape.outputs = dst.shape.outputs;
         body.shape.mutators = dst.shape.mutators;
         bool ok = jit_swap(*jit, parent, std::move(body), probe, oracle);
+        if (ok) {
+          if (recorded) install_body(prog.fns[static_cast<size_t>(parent)], prog.fns[static_cast<size_t>(child)]);
+          else take_body(prog.fns[static_cast<size_t>(parent)], prog.fns[static_cast<size_t>(child)]);
+          if (!fork_src.empty()) write_flow(prog, fork_src);
+        } else if (recorded) {
+          rollback_record(fork_src, dst.shape.name);
+        }
         at_slot(in.dst) = ok ? 1 : 0;
         note_slot(in.dst, in.line);
         break;
@@ -948,6 +961,73 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         note_slot(in.dst, in.line);
         break;
       }
+      case Op::Rollback: {
+        if (!jit) throw Fail("interpret", "rollback wants the interpreter", in.line, 0);
+        int find = find_fn(prog, in.note);
+        if (find < 0) {
+          at_slot(in.dst) = 0;
+          note_slot(in.dst, in.line);
+          break;
+        }
+        if (find == index) throw Fail("interpret", "rollback of a running function", in.line, 0);
+        int steps = 1;
+        if (in.imm == 1) {
+          steps = static_cast<int>(static_cast<int32_t>(at_slot(in.lhs)));
+          if (steps < 1) {
+            at_slot(in.dst) = 0;
+            note_slot(in.dst, in.line);
+            break;
+          }
+        }
+        int done = 0;
+        BcFunc cur = prog.fns[static_cast<size_t>(find)];
+        for (int step = 0; step < steps; ++step) {
+          BcFunc old;
+          if (!rollback_body(in.note, cur, old)) break;
+          int moved = fork_src.empty() ? 0 : rollback_record(fork_src, in.note);
+          if (!moved) {
+            rollback_body_undo(in.note, std::move(old));
+            break;
+          }
+          cur = std::move(old);
+          ++done;
+        }
+        if (!done) {
+          at_slot(in.dst) = 0;
+          note_slot(in.dst, in.line);
+          break;
+        }
+        prog.fns[static_cast<size_t>(find)] = std::move(cur);
+        if (static_cast<size_t>(find) < jit->slot.size()) {
+          JitSlot& slot = jit->slot[static_cast<size_t>(find)];
+          slot.body.reset();
+          slot.dirty = false;
+          slot.code = nullptr;
+          slot.held = false;
+        }
+        if (!fork_src.empty()) write_flow(prog, fork_src);
+        at_slot(in.dst) = static_cast<uint64_t>(done);
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::Annot: {
+        if (in.imm == 0) {
+          if (!set_annot_where(in.note)) throw Fail("interpret", "annot wants ram, disk, or both", in.line, 0);
+          AnnotWhere where = annot_where();
+          at_slot(in.dst) = where == AnnotWhere::Ram ? 1 : where == AnnotWhere::Both ? 2 : 0;
+        } else if (in.imm == 1) {
+          at_slot(in.dst) = static_cast<uint64_t>(flush_annot(prog, fork_src));
+        } else if (in.imm == 2) {
+          auto cut = in.note.find('\n');
+          std::string left = in.note.substr(0, cut);
+          std::string right = cut == std::string::npos ? "" : in.note.substr(cut + 1);
+          at_slot(in.dst) = static_cast<uint64_t>(compare_live(fork_src, left, right));
+        } else {
+          throw Fail("interpret", "annot opcode", in.line, 0);
+        }
+        note_slot(in.dst, in.line);
+        break;
+      }
       case Op::CoReset: {
         std::string prefix = in.note + ":";
         for (auto it = mem.sticky.begin(); it != mem.sticky.end();) {
@@ -968,7 +1048,7 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
 
 }  // namespace
 
-int64_t interpret(const Program& prog, const std::string& entry, Active* active, std::string* jit_log, bool* printed,
+int64_t interpret(Program& prog, const std::string& entry, Active* active, std::string* jit_log, bool* printed,
                   const std::string& fork_src) {
   int index = find_fn(prog, entry);
   if (index < 0) throw Fail("interpret", "no function '" + entry + "'", 0, 0);
@@ -990,7 +1070,7 @@ int64_t interpret(const Program& prog, const std::string& entry, Active* active,
   return signed_result(bits, *fn.shape.outputs[0].atom);
 }
 
-int64_t call_value(const Program& prog, uint32_t fn, const std::vector<uint64_t>& args) {
+int64_t call_value(Program& prog, uint32_t fn, const std::vector<uint64_t>& args) {
   if (fn >= prog.fns.size()) throw Fail("interpret", "no such function", 0, 0);
   const BcFunc& body = prog.fns[fn];
   if (body.shape.outputs.size() != 1 || !body.shape.outputs[0].atom) {

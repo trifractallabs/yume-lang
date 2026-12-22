@@ -532,10 +532,11 @@ struct Binder {
       return fn;
     }
     fn.shape.name = qname;
-    if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace" || raw == "ref" ||
-                    raw == "link" || raw == "origin" || raw == "dest" || raw == "dir" || raw == "strength" ||
-                    raw == "pattern" || raw == "kind" || raw == "walk" || raw == "edit" || raw == "seal" ||
-                    raw == "setstrength" || raw == "setpattern" || raw == "setkind" || raw == "admit")) {
+    if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace" || raw == "rollback" ||
+                    raw == "annot" || raw == "flush" || raw == "compare" || raw == "ref" || raw == "link" || raw == "origin" ||
+                    raw == "dest" || raw == "dir" || raw == "strength" || raw == "pattern" || raw == "kind" || raw == "walk" ||
+                    raw == "edit" || raw == "seal" || raw == "setstrength" || raw == "setpattern" || raw == "setkind" ||
+                    raw == "admit")) {
       throw Fail("bind", raw + " is a host fact", name_tok.line, name_tok.col);
     }
     c.expect(TokenKind::KwIn, "in");
@@ -1583,6 +1584,58 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
     c.expect(TokenKind::RBracket, "]");
     node->atom = types.find("i32");
     if (!as_value) throw Fail("bind", "replace has a result", name.line, name.col);
+    return node;
+  }
+  if (name.text == "rollback") {
+    if (!as_value) throw Fail("bind", "rollback has a result", name.line, name.col);
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "rollback wants a name", c.cur().line, c.cur().col);
+    }
+    node->op = c.cur().text;
+    ++c.i;
+    if (c.eat(TokenKind::Comma)) {
+      auto count = expr(types.find("i32"));
+      if (!count->atom || count->atom->name != "i32") {
+        throw Fail("bind", "rollback wants an i32 count", name.line, name.col);
+      }
+      node->args.push_back(std::move(count));
+    }
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
+    return node;
+  }
+  if (name.text == "annot") {
+    if (!as_value) throw Fail("bind", "annot has a result", name.line, name.col);
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "annot wants ram, disk, or both", c.cur().line, c.cur().col);
+    }
+    node->op = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
+    return node;
+  }
+  if (name.text == "flush") {
+    if (!as_value) throw Fail("bind", "flush has a result", name.line, name.col);
+    if (!c.eat(TokenKind::RBracket)) throw Fail("bind", "flush takes no arguments", c.cur().line, c.cur().col);
+    node->atom = types.find("i32");
+    return node;
+  }
+  if (name.text == "compare") {
+    if (!as_value) throw Fail("bind", "compare has a result", name.line, name.col);
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "compare wants a function", c.cur().line, c.cur().col);
+    }
+    std::string left = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::Comma, ",");
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "compare wants a function", c.cur().line, c.cur().col);
+    }
+    node->op = left + "\n" + c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
     return node;
   }
   if (name.text == "ref" || name.text == "link" || name.text == "origin" || name.text == "dest" || name.text == "dir" ||

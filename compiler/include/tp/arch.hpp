@@ -171,6 +171,8 @@ inline uint32_t arch_bit(Op op) {
     case Op::Dpbusd:
     case Op::Replace:
     case Op::Rel:
+    case Op::Rollback:
+    case Op::Annot:
       return 0;
   }
   return 0;
@@ -280,6 +282,10 @@ inline const char* arch_op_name(Op op) {
       return "loadbmp";
     case Op::Rel:
       return "rel";
+    case Op::Rollback:
+      return "rollback";
+    case Op::Annot:
+      return "annot";
     default:
       return "op";
   }
@@ -340,6 +346,12 @@ inline bool amd64_host_op(Op op) {
 
 inline void arch_require(Target target, const Insn& in) {
   if (in.op == Op::Jmp || in.op == Op::Label) return;
+  if (in.op == Op::Rollback) {
+    throw Fail(target_name(target), "rollback is a host record", in.line, 0);
+  }
+  if (in.op == Op::Annot) {
+    throw Fail(target_name(target), "annot is a host record", in.line, 0);
+  }
   if (target == Target::Amd64 && amd64_host_op(in.op)) return;
   if (target == Target::Amd64 && in.op == Op::Rel) return;
   if (target == Target::Amd64) {
