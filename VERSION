@@ -3,3 +3,4 @@ compiler tpcc
 release 1.3 tripar
 target 1.3 tripar
 system UMMES
+language yume

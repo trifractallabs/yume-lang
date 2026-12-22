@@ -1,0 +1,9 @@
+fn main in[] out[i32] {
+  i32 a = ref in["a"];
+  i32 b = ref in["b"];
+  rel e = link in[a, b, 1];
+  i32 k = setkind in[e, 3];
+  if k != 1 { return 1; }
+  i32 p = setpattern in[e, 1.0];
+  return p;
+}

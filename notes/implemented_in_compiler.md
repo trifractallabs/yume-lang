@@ -62,6 +62,7 @@ Tokenize, bind against the type map, lower to typed three-address bytecode, cons
 | `loadbytes` | yes. One file byte per `i32` cell. The result is the count. A missing file exits. A file longer than the array exits. Cells past the file are left as they were. |
 | `loadfile` | yes. Same read as `loadbytes`. A longer file is cut to the array length, and that length is the result. |
 | `rng` `rand` `randf` | yes. `tp_rng_new`, `tp_rng_clone`, `tp_rand_range`, `tp_randf` in `rt_rng.o`. |
+| `rel` | yes. `rt_rel.o`. A handle, not a `T*`. Direction `1` `2` `3`. Sealed and opaque writes fail. Gated writes return `0`. |
 | `dpbusd` | yes. `vpdpbusd`, then `movd`. |
 | `min` `max` `clamp` `abs` `swap` | yes, lowered to compare and move |
 

@@ -1,6 +1,6 @@
 # Use guide
 
-This is language spec 1.0. The compiler release is 1.3 tripar. The forms in this file run on the interpreter and on the amd64 listing, or both reject them. [notes/1.3.md](notes/1.3.md) records what landed in that release and what stays cut. [MATRIX.md](MATRIX.md) is older and does not win where they differ. A program with `fn main` is parsed by one front end. A file with no `fn main` is not a program.
+This is language spec 1.0. The language is **yume**. The extensions stay `.tpth_s`, `.tpth_f`, and `.tpth_fh`. The compiler release is 1.3 tripar. The compiler is `tpcc`. The system is UMMES. The forms in this file run on the interpreter and on the amd64 listing, or both reject them. [notes/1.3.md](notes/1.3.md) records what landed in that release and what stays cut. [MATRIX.md](MATRIX.md) is older and does not win where they differ. A program with `fn main` is parsed by one front end. A file with no `fn main` is not a program.
 
 `()` groups. It never calls and it never takes an attribute argument. `[]` does.
 
@@ -224,6 +224,18 @@ This is closed. 1.3 does not add a second copy, a value sent back into `pause`, 
 
 A page is 4096 bytes, 512 cells. The interpreter places a frame on the next page when the frame does not fit in the cells left on the current one. The first frame starts at cell 1. An amd64 frame larger than 4096 bytes is rounded up to a page. A `@mutex` static slab is aligned to 64 bytes. A vector is that many consecutive cells. The listing gathers those cells into `ymm`. It does not issue one aligned vector load of the object, and it does not add a second allocator. `@blockinit`, `@blockpack`, and `@paged` are not tokens.
 
+## Relations
+
+A `rel` is a handle into one process-wide table. It is not a `T*` and it is not a capability. A copy names the same row. Handle `0` is absent. The interpreter and the amd64 listing call the same table. Link that listing with `rt_rel.o`. arm64, C++, and SPIR-V reject it: `a rel is an amd64 host table`. A worker that touches a `rel` is not a pure lane.
+
+`ref in["name"]` returns the `i32` node for that name, creating it the first time. The same name is the same node. A node is not a function value. `replace` still swaps a checked function body.
+
+`link in[origin, dest, dir]` returns a `rel`. `dir` is `1` (origin to destination), `2` (both), or `3` (destination to origin). Any other direction is `ref direction`. A missing node is `absent rel`. A new row has strength `1.0`, pattern `0.0`, and kind `0` (plain).
+
+`origin`, `dest`, `dir`, and `kind` read the row as `i32`. `strength` and `pattern` read it as `f64`. `pattern` is the ∂ channel. `walk in[rel, from]` returns the other end when the direction allows that step, and `0` when it does not. A `from` that is neither end is `walk is not on this rel`.
+
+`edit in[rel, origin, dest, dir]` rewrites those three fields and returns `i32` `1`. `setstrength`, `setpattern`, and `setkind` write one field. Kind `1` is gated: a write returns `0` and does not change the row. `admit in[rel]` turns a gated row into plain. Kind `2` is sealed. Kind `3` is opaque. A write of either fails, `sealed rel` or `opaque rel`, and `pattern` can still be read. `seal in[rel]` sets kind `2`. A sealed or opaque row is not admitted.
+
 ## Layout flow
 
 A `flow` is a row from one object to another. It is not a template and it does not monomorphize. It is not the call-atom check. That check is still `.tpth_f`.
@@ -381,6 +393,7 @@ A program that compiles has one meaning. A violation is a compile error or a fai
 - a `@gpuparallel` function that branches, calls, pauses, forks, or starts
 - no AVX on this CPU, or no VNNI for `dpbusd`
 - `rand` with `lo > hi` is a failure
+- `ref direction`, `absent rel`, `sealed rel`, `opaque rel`, `rel kind`, `walk is not on this rel`, or `admit wants a gated rel`
 - a namespace with no name, or a nested namespace
 - a coroutine with an input, or without exactly one result
 - `resume` with arguments, or `initialize` of a template
@@ -409,4 +422,4 @@ A program that compiles has one meaning. A violation is a compile error or a fai
 
 A program that names one of these is rejected, or the token is not a keyword.
 
-No pipe, no pool, no `push` or `pop`. No `select`, `fatal`, `@retry`, or `STOP`. No function value you can store, and no `fnid`, `instance`, `compose`, `bind`, or `transform`. `out[here]` is a monomorphized wrapper, not a value. No Vulkan launch, no XDNA, and no NPU. A `@gpuparallel` function runs on the CPU and cannot diverge. The SPIR-V listing does not launch. No `vfmadd`. No silent vectorization of `do`: only `@vectorize` widens a loop, and a loop it cannot widen is a warning, not a failure. No overload. No multiple inheritance. No vptr. No downcast. No `goto`. No `::`. No nested namespace and no namespace variable. No runtime `number`. No `bf16` arithmetic and no `t64`. `include lib` stays rejected. Coroutines stay one copy. Division by zero is not an `onfail`. There is no undefined behavior. Two atoms do not share a value.
+No pipe, no pool, no `push` or `pop`. No `select`, `fatal`, `@retry`, or `STOP`. No function value you can store, and no `fnid`, `instance`, `compose`, `bind`, or `transform`. `out[here]` is a monomorphized wrapper, not a value. A `rel` is a table handle, not a function value and not a `T*`. No Vulkan launch, no XDNA, and no NPU. A `@gpuparallel` function runs on the CPU and cannot diverge. The SPIR-V listing does not launch. No `vfmadd`. No silent vectorization of `do`: only `@vectorize` widens a loop, and a loop it cannot widen is a warning, not a failure. No overload. No multiple inheritance. No vptr. No downcast. No `goto`. No `::`. No nested namespace and no namespace variable. No runtime `number`. No `bf16` arithmetic and no `t64`. `include lib` stays rejected. Coroutines stay one copy. Division by zero is not an `onfail`. There is no undefined behavior. Two atoms do not share a value.

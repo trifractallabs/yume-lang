@@ -27,6 +27,23 @@ TpRng* tp_rng_clone(const TpRng* src);
 int64_t tp_rand_range(TpRng* r, int64_t lo, int64_t hi, int bits);
 double tp_randf(TpRng* r);
 int32_t tp_dpbusd(uint32_t a, uint32_t b, int32_t acc);
+int tp_rel_failed(void);
+const char* tp_rel_error(void);
+uint64_t tp_rel_ref(const char* name);
+uint64_t tp_rel_link(uint32_t origin, uint32_t dest, int32_t dir);
+int64_t tp_rel_origin(uint64_t h);
+int64_t tp_rel_dest(uint64_t h);
+int64_t tp_rel_dir(uint64_t h);
+int64_t tp_rel_kind(uint64_t h);
+double tp_rel_strength(uint64_t h);
+double tp_rel_pattern(uint64_t h);
+int64_t tp_rel_walk(uint64_t h, uint32_t from);
+int tp_rel_edit(uint64_t h, uint32_t origin, uint32_t dest, int32_t dir);
+int tp_rel_setstrength(uint64_t h, double v);
+int tp_rel_setpattern(uint64_t h, double v);
+int tp_rel_setkind(uint64_t h, int32_t kind);
+int tp_rel_seal(uint64_t h);
+int tp_rel_admit(uint64_t h);
 }
 
 uint64_t mask_bits(int bits) {
@@ -316,7 +333,7 @@ bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
     if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
         in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
         in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate ||
-        in.op == Op::Replace || in.op == Op::CoReset) {
+        in.op == Op::Replace || in.op == Op::CoReset || in.op == Op::Rel) {
       return true;
     }
   }
@@ -878,6 +895,56 @@ uint64_t run_fn(const Program& prog, int index, const std::vector<uint64_t>& arg
         uint32_t b = static_cast<uint32_t>(at_slot(in.rhs));
         int32_t acc = static_cast<int32_t>(at_slot(in.args[0]));
         at_slot(in.dst) = static_cast<uint32_t>(tp_dpbusd(a, b, acc));
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::Rel: {
+        auto died = [&]() {
+          if (!tp_rel_failed()) return false;
+          throw Fail("interpret", tp_rel_error(), in.line, 0);
+        };
+        auto i32s = [&](uint32_t s) { return static_cast<uint32_t>(static_cast<int32_t>(at_slot(s))); };
+        auto f64s = [&](uint32_t s) {
+          uint64_t bits = at_slot(s);
+          double d = 0;
+          std::memcpy(&d, &bits, 8);
+          return d;
+        };
+        uint64_t rel = in.lhs < fn.nslots ? at_slot(in.lhs) : 0;
+        if (in.imm == 0) {
+          uint64_t id = tp_rel_ref(in.note.c_str());
+          if (died()) break;
+          at_slot(in.dst) = id;
+        } else if (in.imm == 1) {
+          uint64_t id = tp_rel_link(i32s(in.lhs), i32s(in.rhs), static_cast<int32_t>(at_slot(in.args[0])));
+          if (died()) break;
+          at_slot(in.dst) = id;
+        } else if (in.imm == 5 || in.imm == 6) {
+          double d = in.imm == 5 ? tp_rel_strength(rel) : tp_rel_pattern(rel);
+          if (died()) break;
+          uint64_t bits = 0;
+          std::memcpy(&bits, &d, 8);
+          at_slot(in.dst) = bits;
+        } else if (in.imm == 11 || in.imm == 12) {
+          int got = in.imm == 11 ? tp_rel_setstrength(rel, f64s(in.rhs)) : tp_rel_setpattern(rel, f64s(in.rhs));
+          if (died()) break;
+          at_slot(in.dst) = static_cast<uint32_t>(got);
+        } else {
+          int64_t got = 0;
+          if (in.imm == 2) got = tp_rel_origin(rel);
+          else if (in.imm == 3) got = tp_rel_dest(rel);
+          else if (in.imm == 4) got = tp_rel_dir(rel);
+          else if (in.imm == 7) got = tp_rel_kind(rel);
+          else if (in.imm == 8) got = tp_rel_walk(rel, i32s(in.rhs));
+          else if (in.imm == 9) {
+            got = tp_rel_edit(rel, i32s(in.rhs), i32s(in.args[0]), static_cast<int32_t>(at_slot(in.args[1])));
+          } else if (in.imm == 10) got = tp_rel_seal(rel);
+          else if (in.imm == 13) got = tp_rel_setkind(rel, static_cast<int32_t>(at_slot(in.rhs)));
+          else if (in.imm == 14) got = tp_rel_admit(rel);
+          else throw Fail("interpret", "rel opcode", in.line, 0);
+          if (died()) break;
+          at_slot(in.dst) = static_cast<uint64_t>(got);
+        }
         note_slot(in.dst, in.line);
         break;
       }

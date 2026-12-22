@@ -10,6 +10,8 @@ Snapshots are hashes. A hash already tried is not tried again. Effects are pure,
 
 Not chosen: a solver on every function, equality saturation, capability pointers, simulated annealing.
 
+The relation table is the graph the AI edits. A `rel` is `{origin, destination, direction, strength, pattern, kind}`. Kind is plain, gated, sealed, or opaque. Writes of a sealed or opaque row fail. A gated write is held. `replace` is still the only way a live function body changes. The table is not a cell pointer.
+
 ## The annotation the table has to expose
 
 `compiler/tpcc --flow file.tpth_s` writes `file.tpth_f` and `file.tpth_fh` after eval. The index is the bytecode that runs. A row is an edge: a from face, a to face, a family, and a kind that belongs to that family. The families are `branch`, `depend`, `use`, and `call`. `branch.bool_false` and `branch.range_out` are different kinds. Pure, impure, and mutable are the effect attribute of a call, not more kinds. `start` and `run` are impure even when the worker is pure. Counts are bytecode sites, not runs. The records are in [ANALYSIS.md](ANALYSIS.md). Trip counts and the old `O()` pass are not this index.

@@ -7,7 +7,8 @@ namespace tp {
 /* Expanded pointer list. Lookup is by kind name.
    The program loads and stores only `cell`. The other rows exist so FFI,
    @inlined, and the JIT can be told apart. They are not new spellings,
-   and they are not capability pointers. SPIR-V keeps none of them:
+   and they are not capability pointers. A `rel` is not a row here:
+   it is a handle into the relation table, not an address. SPIR-V keeps none of them:
    a shader does not keep a host pointer. `window` and `gather` are not rows. */
 
 struct PtrKind {

@@ -26,7 +26,7 @@ bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
     if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
         in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
         in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate || in.op == Op::Replace ||
-        in.op == Op::CoReset)
+        in.op == Op::CoReset || in.op == Op::Rel)
       return true;
   }
   return false;
@@ -428,6 +428,10 @@ std::string emit_amd64(const Program& prog) {
     int fp_of[4] = {-1, -1, -1, -1};
     int gp_of[2] = {-1, -1};
     int cur_ip = 0;
+    bool ctrl = false;
+    for (const Insn& in : fn.code) {
+      if (in.op == Op::Label || in.op == Op::Jmp || in.op == Op::Br || in.op == Op::BrRange) ctrl = true;
+    }
     std::vector<std::vector<int>> reads(fn.nslots);
     {
       auto note_s = [&](int i, uint32_t s) {
@@ -495,7 +499,7 @@ std::string emit_amd64(const Program& prog) {
     auto barrier = [&]() {
       for (int r = 0; r < 4; ++r) {
         int s = fp_of[r];
-        if (s >= 0 && home[static_cast<size_t>(s)].dirty && used_from(static_cast<uint32_t>(s), cur_ip)) spill_fp(r);
+        if (s >= 0 && home[static_cast<size_t>(s)].dirty && (ctrl || used_from(static_cast<uint32_t>(s), cur_ip))) spill_fp(r);
         if (s >= 0) {
           home[static_cast<size_t>(s)].fp = -1;
           home[static_cast<size_t>(s)].dirty = false;
@@ -504,7 +508,7 @@ std::string emit_amd64(const Program& prog) {
       }
       for (int r = 0; r < 2; ++r) {
         int s = gp_of[r];
-        if (s >= 0 && home[static_cast<size_t>(s)].dirty && used_from(static_cast<uint32_t>(s), cur_ip)) spill_gp(r);
+        if (s >= 0 && home[static_cast<size_t>(s)].dirty && (ctrl || used_from(static_cast<uint32_t>(s), cur_ip))) spill_gp(r);
         if (s >= 0) {
           home[static_cast<size_t>(s)].gp = -1;
           home[static_cast<size_t>(s)].dirty = false;
@@ -811,6 +815,7 @@ std::string emit_amd64(const Program& prog) {
         if (pin[in.dst]) {
           int D = pick_gp(fn.nslots, L, R, wide_bits);
           if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+          if (!R.mem && R.reg == D) R.mem = true;
           if (L.mem || L.reg != D) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
           out += "    " + std::string(ihow) + " " + gp_txt(R) + ", " + gpr(D, wide_bits) + "\n";
           gp_finish(D);
@@ -819,6 +824,7 @@ std::string emit_amd64(const Program& prog) {
         bool inplace = in.dst == in.lhs && !L.mem && L.bits == wide_bits && L.reg != (R.mem ? -1 : R.reg);
         int D = inplace ? L.reg : pick_gp(in.dst, L, R, wide_bits);
         if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        if (!R.mem && R.reg == D) R.mem = true;
         if (!inplace && (L.mem || L.reg != D)) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
         out += "    " + std::string(ihow) + " " + gp_txt(R) + ", " + gpr(D, wide_bits) + "\n";
         gp_finish(D);
@@ -830,6 +836,7 @@ std::string emit_amd64(const Program& prog) {
         Loc R = in.op == Op::BitNot ? Loc{} : take_gp(in.rhs, wide_bits);
         int D = pick_gp(pin[in.dst] ? fn.nslots : in.dst, L, R, wide_bits);
         if (D < 0) throw Fail("amd64", "no scalar register", in.line, 0);
+        if (!R.mem && R.reg == D) R.mem = true;
         if (L.mem || L.reg != D) out += "    mov " + gp_txt(L) + ", " + gpr(D, wide_bits) + "\n";
         if (in.op == Op::BitNot) out += "    not " + gpr(D, wide_bits) + "\n";
         else out += "    " + std::string(ihow) + " " + gp_txt(R) + ", " + gpr(D, wide_bits) + "\n";
@@ -1714,6 +1721,67 @@ std::string emit_amd64(const Program& prog) {
           out += "    movd %xmm0, %eax\n";
           out += "    mov %eax, " + slot(in.dst) + "\n";
           break;
+        case Op::Rel: {
+          needs_fail = true;
+          saw_host = true;
+          auto keep = [&]() {
+            out += "    mov %rax, %r11\n";
+            out += "    call tp_rel_failed@PLT\n";
+            out += "    test %eax, %eax\n";
+            out += "    jnz .Ltp_fail\n";
+          };
+          if (in.imm == 0) {
+            int id = static_cast<int>(strs.size());
+            strs.push_back(in.note);
+            out += "    lea .Ltp_s" + std::to_string(id) + "(%rip), %rdi\n";
+            out += "    call tp_rel_ref@PLT\n";
+            keep();
+            out += "    mov %r11d, " + slot(in.dst) + "\n";
+          } else if (in.imm == 1) {
+            out += "    mov " + slot(in.lhs) + ", %edi\n";
+            out += "    mov " + slot(in.rhs) + ", %esi\n";
+            out += "    mov " + slot(in.args[0]) + ", %edx\n";
+            out += "    call tp_rel_link@PLT\n";
+            keep();
+            out += "    mov %r11, " + slot(in.dst) + "\n";
+          } else if (in.imm == 5 || in.imm == 6) {
+            out += "    mov " + slot(in.lhs) + ", %rdi\n";
+            out += in.imm == 5 ? "    call tp_rel_strength@PLT\n" : "    call tp_rel_pattern@PLT\n";
+            out += "    movsd %xmm0, " + slot(in.dst) + "\n";
+            out += "    call tp_rel_failed@PLT\n    test %eax, %eax\n    jnz .Ltp_fail\n";
+          } else if (in.imm == 11 || in.imm == 12) {
+            out += "    mov " + slot(in.lhs) + ", %rdi\n";
+            out += "    movsd " + slot(in.rhs) + ", %xmm0\n";
+            out += in.imm == 11 ? "    call tp_rel_setstrength@PLT\n" : "    call tp_rel_setpattern@PLT\n";
+            keep();
+            out += "    mov %r11d, " + slot(in.dst) + "\n";
+          } else {
+            out += "    mov " + slot(in.lhs) + ", %rdi\n";
+            const char* sym = nullptr;
+            if (in.imm == 2) sym = "tp_rel_origin";
+            else if (in.imm == 3) sym = "tp_rel_dest";
+            else if (in.imm == 4) sym = "tp_rel_dir";
+            else if (in.imm == 7) sym = "tp_rel_kind";
+            else if (in.imm == 8) {
+              sym = "tp_rel_walk";
+              out += "    mov " + slot(in.rhs) + ", %esi\n";
+            } else if (in.imm == 9) {
+              sym = "tp_rel_edit";
+              out += "    mov " + slot(in.rhs) + ", %esi\n";
+              out += "    mov " + slot(in.args[0]) + ", %edx\n";
+              out += "    mov " + slot(in.args[1]) + ", %ecx\n";
+            } else if (in.imm == 10) sym = "tp_rel_seal";
+            else if (in.imm == 13) {
+              sym = "tp_rel_setkind";
+              out += "    mov " + slot(in.rhs) + ", %esi\n";
+            } else if (in.imm == 14) sym = "tp_rel_admit";
+            if (!sym) throw Fail("amd64", "rel opcode", in.line, 0);
+            out += "    call " + std::string(sym) + "@PLT\n";
+            keep();
+            out += "    mov %r11d, " + slot(in.dst) + "\n";
+          }
+          break;
+        }
         default:
           throw Fail("amd64", "no row for this opcode yet", in.line, 0);
       }
@@ -2462,7 +2530,7 @@ std::string emit_amd64(const Program& prog) {
     out += "    ret\n";
   }
   if (needs_fail) out += ".Ltp_fail:\n    mov $1, %edi\n    call exit@PLT\n";
-  if (saw_host) {
+  if (saw_host || !strs.empty()) {
     out += "    .section .rodata\n";
     out += ".Ltp_fmt_d: .asciz \"%d\\n\"\n";
     out += ".Ltp_fmt_ll: .asciz \"%lld\\n\"\n";

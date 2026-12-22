@@ -50,6 +50,7 @@ The front end is the same one the compiler uses: tokenize, bind against the type
 | `include "file.tpth_s"` | yes, once. `@private` in that file is not visible here. A header is rejected. `include lib` is rejected. Deeper than 8 is `include is too deep`. |
 | `fork` `start` `finish` `run` `@parallel[n]` | yes. A pure worker (one `i32` in, one `f64` out, no shared cell in it or its callees) with a count above 1 runs on threads. The sum is lane order `0 .. count-1`. A count outside `1 .. 64` is `lane count is outside 1 .. 64`. Any other worker runs one lane after another on this thread. |
 | `rng` `rand` `randf` | yes. `mt19937_64`. A copy clones the engine. `rand` is unbiased. `lo > hi` is `rand range`. |
+| `rel` | yes. Same table as the amd64 listing. A copy names the same row. |
 | `dpbusd` | yes. One dword, unsigned byte times signed byte, added to the accumulator. No VNNI is `this cpu has no vnni`. |
 | `@comptime` `@compeval` | yes. A constant non-float call folds. `@compeval` of a non-constant is `compeval wants constants`. |
 | `defer` `onfail` `faildefer` | yes. `defer` runs before the returned expression is read, last deferred first. `onfail` catches `@require`. `faildefer` runs only on that path. Division by zero is not caught. |

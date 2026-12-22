@@ -9,9 +9,10 @@ SRC = src/diag.cpp src/types.cpp src/lex.cpp src/bind.cpp src/lower.cpp src/arit
 
 all: tpcc
 
-tpcc: $(SRC) src/rt_rng.c include/tp/diag.hpp include/tp/types.hpp include/tp/token.hpp include/tp/unit.hpp include/tp/bytecode.hpp include/tp/arch.hpp include/tp/pointer.hpp include/tp/arith.hpp include/tp/eval.hpp include/tp/target.hpp include/tp/jit.hpp include/tp/flow.hpp include/tp/mutate.hpp
+tpcc: $(SRC) src/rt_rng.c src/rt_rel.c include/tp/diag.hpp include/tp/types.hpp include/tp/token.hpp include/tp/unit.hpp include/tp/bytecode.hpp include/tp/arch.hpp include/tp/pointer.hpp include/tp/arith.hpp include/tp/eval.hpp include/tp/target.hpp include/tp/jit.hpp include/tp/flow.hpp include/tp/mutate.hpp
 	gcc -Wall -Wextra -Werror -O2 -c src/rt_rng.c -o rt_rng.o
-	$(CXX) $(CXXFLAGS) -o tpcc $(SRC) rt_rng.o -ldl -pthread
+	gcc -Wall -Wextra -Werror -O2 -c src/rt_rel.c -o rt_rel.o
+	$(CXX) $(CXXFLAGS) -o tpcc $(SRC) rt_rng.o rt_rel.o -ldl -pthread
 
 test: tpcc
 	./tpcc --run tests/add.tpth_s | grep -qx 'result 42'
@@ -450,6 +451,25 @@ test: tpcc
 	./tpcc --asm /tmp/tpcc_vecbad.s tests/vecbad.tpth_s 2>/tmp/tpcc_vecbad.err
 	gcc -o /tmp/tpcc_vecbad /tmp/tpcc_vecbad.s
 	set +e; /tmp/tpcc_vecbad; code=$$?; set -e; test $$code -eq 4
+	./tpcc --run tests/rel.tpth_s | grep -qx 'result 0'
+	./tpcc --asm /tmp/tpcc_rel.s tests/rel.tpth_s
+	gcc -o /tmp/tpcc_rel /tmp/tpcc_rel.s rt_rel.o
+	set +e; /tmp/tpcc_rel; code=$$?; set -e; test $$code -eq 0
+	if ./tpcc --run tests/relseal.tpth_s >/tmp/tpcc_relseal.err 2>&1; then echo 'sealed rel was written'; exit 1; fi
+	grep -q 'sealed rel' /tmp/tpcc_relseal.err
+	./tpcc --asm /tmp/tpcc_relseal.s tests/relseal.tpth_s
+	gcc -o /tmp/tpcc_relseal /tmp/tpcc_relseal.s rt_rel.o
+	set +e; /tmp/tpcc_relseal; code=$$?; set -e; test $$code -ne 0
+	if ./tpcc --run tests/reldir.tpth_s >/tmp/tpcc_reldir.err 2>&1; then echo 'bad direction was accepted'; exit 1; fi
+	grep -q 'ref direction' /tmp/tpcc_reldir.err
+	./tpcc --asm /tmp/tpcc_reldir.s tests/reldir.tpth_s
+	gcc -o /tmp/tpcc_reldir /tmp/tpcc_reldir.s rt_rel.o
+	set +e; /tmp/tpcc_reldir; code=$$?; set -e; test $$code -ne 0
+	if ./tpcc --run tests/relopaque.tpth_s >/tmp/tpcc_relopaque.err 2>&1; then echo 'opaque rel was written'; exit 1; fi
+	grep -q 'opaque rel' /tmp/tpcc_relopaque.err
+	./tpcc --asm /tmp/tpcc_relopaque.s tests/relopaque.tpth_s
+	gcc -o /tmp/tpcc_relopaque /tmp/tpcc_relopaque.s rt_rel.o
+	set +e; /tmp/tpcc_relopaque; code=$$?; set -e; test $$code -ne 0
 
 clean:
 	rm -f tpcc

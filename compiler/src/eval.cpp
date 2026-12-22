@@ -208,7 +208,7 @@ void drop_unread(BcFunc& fn, int& dropped) {
                 in.op == Op::StaticInit || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Lock || in.op == Op::Unlock ||
                 in.op == Op::Watch || in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp ||
                 in.op == Op::Mutate || in.op == Op::Replace || in.op == Op::CoReset || in.op == Op::RngNew || in.op == Op::Rand || in.op == Op::Randf ||
-                in.op == Op::Dpbusd;
+                in.op == Op::Dpbusd || in.op == Op::Rel;
     bool live = side || (writes && used[in.dst]);
     if (writes && in.op != Op::Ret) used[in.dst] = 0;
     if (!live) {

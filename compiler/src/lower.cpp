@@ -940,6 +940,78 @@ struct Lowerer {
           put(in);
           return dst;
         }
+        if (e.name == "ref" || e.name == "link" || e.name == "origin" || e.name == "dest" || e.name == "dir" ||
+            e.name == "strength" || e.name == "pattern" || e.name == "kind" || e.name == "walk" || e.name == "edit" ||
+            e.name == "seal" || e.name == "setstrength" || e.name == "setpattern" || e.name == "setkind" ||
+            e.name == "admit") {
+          uint32_t dst = fresh(e.name);
+          Insn in;
+          in.op = Op::Rel;
+          in.atom = e.atom;
+          in.dst = dst;
+          in.line = e.line;
+          auto take = [&](size_t i) {
+            if (i >= e.args.size() || !e.args[i]) throw Fail("bytecode", e.name + " argument", e.line, e.col);
+            return emit_expr(*e.args[i]);
+          };
+          if (e.name == "ref") {
+            in.imm = 0;
+            in.note = e.op;
+          } else if (e.name == "link") {
+            in.imm = 1;
+            in.lhs = take(0);
+            in.rhs = take(1);
+            in.args.push_back(take(2));
+          } else if (e.name == "origin") {
+            in.imm = 2;
+            in.lhs = take(0);
+          } else if (e.name == "dest") {
+            in.imm = 3;
+            in.lhs = take(0);
+          } else if (e.name == "dir") {
+            in.imm = 4;
+            in.lhs = take(0);
+          } else if (e.name == "strength") {
+            in.imm = 5;
+            in.lhs = take(0);
+          } else if (e.name == "pattern") {
+            in.imm = 6;
+            in.lhs = take(0);
+          } else if (e.name == "kind") {
+            in.imm = 7;
+            in.lhs = take(0);
+          } else if (e.name == "walk") {
+            in.imm = 8;
+            in.lhs = take(0);
+            in.rhs = take(1);
+          } else if (e.name == "edit") {
+            in.imm = 9;
+            in.lhs = take(0);
+            in.rhs = take(1);
+            in.args.push_back(take(2));
+            in.args.push_back(take(3));
+          } else if (e.name == "seal") {
+            in.imm = 10;
+            in.lhs = take(0);
+          } else if (e.name == "setstrength") {
+            in.imm = 11;
+            in.lhs = take(0);
+            in.rhs = take(1);
+          } else if (e.name == "setpattern") {
+            in.imm = 12;
+            in.lhs = take(0);
+            in.rhs = take(1);
+          } else if (e.name == "setkind") {
+            in.imm = 13;
+            in.lhs = take(0);
+            in.rhs = take(1);
+          } else {
+            in.imm = 14;
+            in.lhs = take(0);
+          }
+          put(in);
+          return dst;
+        }
         if (!fn_of) throw Fail("bytecode", "no function table", e.line, e.col);
         auto found = fn_of->find(e.name);
         if (found == fn_of->end()) throw Fail("bytecode", "'" + e.name + "' is not declared", e.line, e.col);
@@ -1899,7 +1971,7 @@ struct Lowerer {
     if (src.gpu) {
       for (const Insn& in : fn.code) {
         if (in.op == Op::Br || in.op == Op::Jmp || in.op == Op::BrRange || in.op == Op::Call || in.op == Op::Pause ||
-            in.op == Op::Fork || in.op == Op::Start || in.op == Op::Trap) {
+            in.op == Op::Fork || in.op == Op::Start || in.op == Op::Trap || in.op == Op::Rel) {
           throw Fail("bytecode", "a @gpuparallel function is uniform", in.line, 0);
         }
       }
@@ -1932,6 +2004,7 @@ struct Lowerer {
         else if (in.op == Op::Freemem) why = "freemem";
         else if (in.op == Op::Mutate) why = "mutate";
         else if (in.op == Op::Replace) why = "replace";
+        else if (in.op == Op::Rel) why = "rel";
         else if (in.op == Op::Addr || in.op == Op::Load || in.op == Op::Store) why = "pointer";
       }
       if (!why.empty()) throw Fail("bytecode", "@inlined function is not pure (" + why + ")", src.body.empty() ? 0 : src.body[0].line, 0);

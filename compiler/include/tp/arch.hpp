@@ -170,6 +170,7 @@ inline uint32_t arch_bit(Op op) {
     case Op::Randf:
     case Op::Dpbusd:
     case Op::Replace:
+    case Op::Rel:
       return 0;
   }
   return 0;
@@ -277,6 +278,8 @@ inline const char* arch_op_name(Op op) {
       return "loadbytes";
     case Op::LoadBmp:
       return "loadbmp";
+    case Op::Rel:
+      return "rel";
     default:
       return "op";
   }
@@ -328,6 +331,7 @@ inline bool amd64_host_op(Op op) {
     case Op::Rand:
     case Op::Randf:
     case Op::Dpbusd:
+    case Op::Rel:
       return true;
     default:
       return false;
@@ -337,6 +341,14 @@ inline bool amd64_host_op(Op op) {
 inline void arch_require(Target target, const Insn& in) {
   if (in.op == Op::Jmp || in.op == Op::Label) return;
   if (target == Target::Amd64 && amd64_host_op(in.op)) return;
+  if (target == Target::Amd64 && in.op == Op::Rel) return;
+  if (target == Target::Amd64) {
+    bool rel_atom = (in.atom && in.atom->name == "rel") || (in.src && in.src->name == "rel");
+    if (rel_atom && (in.op == Op::Mov || in.op == Op::Ret || in.op == Op::Eq || in.op == Op::Ne)) return;
+  }
+  if (in.op == Op::Rel) {
+    throw Fail(target_name(target), "a rel is an amd64 host table", in.line, 0);
+  }
   if (in.op == Op::Call && !in.atom) {
     if (target == Target::Spirv) {
       throw Fail("spirv", "a call has no SPIR-V calling convention yet", in.line, 0);

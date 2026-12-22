@@ -254,6 +254,11 @@ void reads_of(const Insn& in, uint32_t n, std::vector<int32_t>& out) {
       push_slot(out, in.rhs, n);
       for (uint32_t a : in.args) push_slot(out, a, n);
       break;
+    case Op::Rel:
+      push_slot(out, in.lhs, n);
+      push_slot(out, in.rhs, n);
+      for (uint32_t a : in.args) push_slot(out, a, n);
+      break;
   }
 }
 
@@ -304,6 +309,7 @@ int32_t write_of(const Insn& in, uint32_t n) {
     case Op::Rand:
     case Op::Randf:
     case Op::Dpbusd:
+    case Op::Rel:
       return dst();
     case Op::StaticInit:
       return in.imm == 0 ? dst() : -1;
@@ -340,6 +346,7 @@ bool host_effect(Op op) {
     case Op::Freemem:
     case Op::Mutate:
     case Op::Replace:
+    case Op::Rel:
     case Op::Trap:
     case Op::StaticInit:
     case Op::Clock:

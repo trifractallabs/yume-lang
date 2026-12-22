@@ -1,0 +1,33 @@
+fn main in[] out[i32] {
+  i32 a = ref in["left"];
+  i32 b = ref in["right"];
+  i32 again = ref in["left"];
+  if a != again { return 1; }
+  if a == 0 { return 2; }
+  if b == 0 { return 3; }
+  rel e = link in[a, b, 1];
+  rel same = e;
+  if origin in[e] != a { return 4; }
+  if dest in[e] != b { return 5; }
+  if dir in[e] != 1 { return 6; }
+  if kind in[e] != 0 { return 7; }
+  if walk in[e, a] != b { return 8; }
+  if walk in[e, b] != 0 { return 9; }
+  if edit in[same, a, b, 2] != 1 { return 10; }
+  if dir in[e] != 2 { return 11; }
+  if walk in[e, b] != a { return 12; }
+  if setstrength in[e, 0.5] != 1 { return 13; }
+  if setpattern in[e, 0.25] != 1 { return 14; }
+  if setkind in[e, 1] != 1 { return 15; }
+  if edit in[e, b, a, 3] != 0 { return 16; }
+  if dir in[e] != 2 { return 17; }
+  if setstrength in[e, 0.0] != 0 { return 18; }
+  if admit in[e] != 1 { return 19; }
+  if kind in[e] != 0 { return 20; }
+  if edit in[e, a, b, 3] != 1 { return 21; }
+  if walk in[e, a] != 0 { return 22; }
+  if walk in[e, b] != a { return 23; }
+  if seal in[e] != 1 { return 24; }
+  if kind in[e] != 2 { return 25; }
+  return 0;
+}

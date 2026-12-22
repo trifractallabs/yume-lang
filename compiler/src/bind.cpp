@@ -312,6 +312,9 @@ struct Binder {
     if (left->atom && left->atom->name == "rng" && op.text != "==" && op.text != "!=") {
       throw Fail("bind", "no arithmetic row for rng", op.line, op.col);
     }
+    if (left->atom && left->atom->name == "rel" && op.text != "==" && op.text != "!=") {
+      throw Fail("bind", "no arithmetic row for rel", op.line, op.col);
+    }
     need_same(*left, *right, op);
     auto node = std::make_unique<Expr>();
     node->kind = ExprKind::Bin;
@@ -529,7 +532,12 @@ struct Binder {
       return fn;
     }
     fn.shape.name = qname;
-    if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace")) throw Fail("bind", raw + " is a host fact", name_tok.line, name_tok.col);
+    if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace" || raw == "ref" ||
+                    raw == "link" || raw == "origin" || raw == "dest" || raw == "dir" || raw == "strength" ||
+                    raw == "pattern" || raw == "kind" || raw == "walk" || raw == "edit" || raw == "seal" ||
+                    raw == "setstrength" || raw == "setpattern" || raw == "setkind" || raw == "admit")) {
+      throw Fail("bind", raw + " is a host fact", name_tok.line, name_tok.col);
+    }
     c.expect(TokenKind::KwIn, "in");
     c.expect(TokenKind::LBracket, "[");
     auto saved_locals = locals;
@@ -1575,6 +1583,78 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
     c.expect(TokenKind::RBracket, "]");
     node->atom = types.find("i32");
     if (!as_value) throw Fail("bind", "replace has a result", name.line, name.col);
+    return node;
+  }
+  if (name.text == "ref" || name.text == "link" || name.text == "origin" || name.text == "dest" || name.text == "dir" ||
+      name.text == "strength" || name.text == "pattern" || name.text == "kind" || name.text == "walk" || name.text == "edit" ||
+      name.text == "seal" || name.text == "setstrength" || name.text == "setpattern" || name.text == "setkind" ||
+      name.text == "admit") {
+    if (!as_value) throw Fail("bind", name.text + " has a result", name.line, name.col);
+    if (name.text == "ref") {
+      if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+        throw Fail("bind", "ref wants a name", c.cur().line, c.cur().col);
+      }
+      node->op = c.cur().text;
+      ++c.i;
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("i32");
+      return node;
+    }
+    auto want = [&](const char* who, const Atom* atom, const char* why) {
+      auto arg = expr(atom);
+      if (!arg->atom || arg->atom != atom) throw Fail("bind", std::string(who) + " " + why, name.line, name.col);
+      return arg;
+    };
+    if (name.text == "link") {
+      node->args.push_back(want("link", types.find("i32"), "wants an i32 node"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("link", types.find("i32"), "wants an i32 node"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("link", types.find("i32"), "wants an i32 direction"));
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("rel");
+      return node;
+    }
+    if (name.text == "edit") {
+      node->args.push_back(want("edit", types.find("rel"), "wants a rel"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("edit", types.find("i32"), "wants an i32 node"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("edit", types.find("i32"), "wants an i32 node"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("edit", types.find("i32"), "wants an i32 direction"));
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("i32");
+      return node;
+    }
+    if (name.text == "walk") {
+      node->args.push_back(want("walk", types.find("rel"), "wants a rel"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("walk", types.find("i32"), "wants an i32 node"));
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("i32");
+      return node;
+    }
+    if (name.text == "setstrength" || name.text == "setpattern") {
+      node->args.push_back(want(name.text.c_str(), types.find("rel"), "wants a rel"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want(name.text.c_str(), types.find("f64"), "wants an f64"));
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("i32");
+      return node;
+    }
+    if (name.text == "setkind") {
+      node->args.push_back(want("setkind", types.find("rel"), "wants a rel"));
+      c.expect(TokenKind::Comma, ",");
+      node->args.push_back(want("setkind", types.find("i32"), "wants an i32 kind"));
+      c.expect(TokenKind::RBracket, "]");
+      node->atom = types.find("i32");
+      return node;
+    }
+    node->args.push_back(want(name.text.c_str(), types.find("rel"), "wants a rel"));
+    c.expect(TokenKind::RBracket, "]");
+    if (name.text == "strength" || name.text == "pattern") node->atom = types.find("f64");
+    else node->atom = types.find("i32");
     return node;
   }
   if (name.text == "print" || name.text == "min" || name.text == "max" || name.text == "clamp" || name.text == "abs" ||
