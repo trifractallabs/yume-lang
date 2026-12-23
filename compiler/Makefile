@@ -581,6 +581,8 @@ test: tpcc
 	if ./tpcc --asm /tmp/tpcc_indexhost.s tests/indexhost.tpth_s >/tmp/tpcc_indexhost.err 2>&1; then echo 'listing accepted index'; exit 1; fi
 	grep -q 'self is a host record' /tmp/tpcc_indexhost.err
 	rm -f /tmp/tpcc_indexhost.s tests/indexhost.tpth_f tests/indexhost.tpth_fh tests/indexhost.tpth_d
+	./tpcc --run tests/meta.tpth_s | grep -qx 'result 0'
+	rm -f tests/meta.tpth_f tests/meta.tpth_fh tests/meta.tpth_d
 
 clean:
 	rm -f tpcc

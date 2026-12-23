@@ -1,0 +1,46 @@
+fn saw in[i32* buf, i32 n, i32 a, i32 b, i32 c, i32 d] out[i32] {
+  i32 i = 0;
+  loop {
+    if !(i + 3 < n) { leave; }
+    if buf[i] == a {
+      if buf[i + 1] == b {
+        if buf[i + 2] == c {
+          if buf[i + 3] == d { return 1; }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  return 0;
+}
+
+fn straight in[i32 x] out[i32] {
+  return x;
+}
+
+fn spin in[i32 n] out[i32] {
+  i32 s = 0;
+  i32 i = 0;
+  loop {
+    if !(i < n) { leave; }
+    s = s + i;
+    i = i + 1;
+  }
+  return s;
+}
+
+fn pick in[i32* buf, i32 cap] out[i32] {
+  i32 n = index in["straight", buf, cap];
+  if n < 16 { return 1; }
+  if saw in[buf, n, 99, 107, 32, 49] != 0 { return 2; }
+  i32 m = index in["spin", buf, cap];
+  if m < 16 { return 3; }
+  if saw in[buf, m, 99, 107, 32, 49] != 1 { return 4; }
+  if spin in[4] != 6 { return 5; }
+  return 0;
+}
+
+fn main in[] out[i32] {
+  i32 buf[8192];
+  return pick in[&buf, 8192];
+}
