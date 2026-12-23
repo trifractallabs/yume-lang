@@ -870,6 +870,16 @@ struct Lowerer {
           put(in);
           return dst;
         }
+        if (e.name == "now") {
+          uint32_t dst = fresh("now");
+          Insn in;
+          in.op = Op::Clock;
+          in.atom = unit->atom_f64;
+          in.dst = dst;
+          in.line = e.line;
+          put(in);
+          return dst;
+        }
         if (e.name == "threads" || e.name == "freemem") {
           uint32_t dst = fresh(e.name);
           Insn in;

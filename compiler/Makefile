@@ -583,6 +583,12 @@ test: tpcc
 	rm -f /tmp/tpcc_indexhost.s tests/indexhost.tpth_f tests/indexhost.tpth_fh tests/indexhost.tpth_d
 	./tpcc --run tests/meta.tpth_s | grep -qx 'result 0'
 	rm -f tests/meta.tpth_f tests/meta.tpth_fh tests/meta.tpth_d
+	rm -rf tests/opt.tpth_s.tpth_fork.git
+	rm -f tests/opt.tpth_d tests/opt.tpth_f tests/opt.tpth_fh
+	./tpcc --run tests/opt.tpth_s | grep -qx 'result 0'
+	grep -q 'why: halt' tests/opt.tpth_d
+	rm -rf tests/opt.tpth_s.tpth_fork.git
+	rm -f tests/opt.tpth_d tests/opt.tpth_f tests/opt.tpth_fh
 
 clean:
 	rm -f tpcc

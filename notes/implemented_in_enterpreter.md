@@ -61,7 +61,7 @@ The front end is the same one the compiler uses: tokenize, bind against the type
 | `@gpuparallel` | a straight body runs here, on the CPU. A branch, call, pause, fork, or start is `a @gpuparallel function is uniform`. |
 | `@mutex`, `lock`, `unlock`, `hold` | yes. The first store arms the cell. After that, a use outside `lock` or `hold` is `outside lock or hold`. The amd64 listing exits the same way. |
 | `threads` `freemem` | yes. The OS count, and available RAM in bytes. If the host cannot ask, it is a failure. It does not invent a 0. |
-| `@time["name"] watch <f64> { }` | yes. `CLOCK_MONOTONIC`. Prints `name seconds value`. |
+| `@time["name"] watch <f64> { }` | yes. `CLOCK_MONOTONIC`. Prints `name seconds value`. `now in[]` returns that same clock as an `f64`. |
 | `saveArrayAsbmp` | yes. Same pixel rule as the amd64 listing. The signal is `i32` 1 or 0, not a thrown failure. `width * height` must fit in the declared cells from that pointer. Otherwise the result is 0 and nothing is written. |
 | `savebmp` | yes. An `i32` array, a path, a width, and a height. No result. A failed write is `savebmp failed`. |
 | `loadbmp` | yes. 24-bit uncompressed BMP. The array length must be `width * height`. A pixel is `r * 65536 + g * 256 + b`. A missing, compressed, or wrong-size file is `cannot read` or `bitmap`. Negative height is top-down. |

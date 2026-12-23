@@ -534,7 +534,7 @@ struct Binder {
     fn.shape.name = qname;
     if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace" || raw == "rollback" ||
                     raw == "annot" || raw == "flush" || raw == "compare" || raw == "merge" || raw == "code" ||
-                    raw == "segment" || raw == "halt" || raw == "index" || raw == "ref" || raw == "link" || raw == "origin" ||
+                    raw == "segment" || raw == "halt" || raw == "index" || raw == "now" || raw == "ref" || raw == "link" || raw == "origin" ||
                     raw == "dest" || raw == "dir" || raw == "strength" || raw == "pattern" || raw == "kind" || raw == "walk" ||
                     raw == "edit" || raw == "seal" || raw == "setstrength" || raw == "setpattern" || raw == "setkind" ||
                     raw == "admit")) {
@@ -1546,6 +1546,12 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
     node->args.push_back(std::move(data));
     node->args.push_back(std::move(width));
     node->args.push_back(std::move(height));
+    return node;
+  }
+  if (name.text == "now") {
+    if (!as_value) throw Fail("bind", "now has a result", name.line, name.col);
+    if (!c.eat(TokenKind::RBracket)) throw Fail("bind", "now takes no arguments", c.cur().line, c.cur().col);
+    node->atom = types.find("f64");
     return node;
   }
   if (name.text == "threads" || name.text == "freemem") {
