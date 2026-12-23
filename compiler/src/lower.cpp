@@ -955,7 +955,7 @@ struct Lowerer {
           put(in);
           return dst;
         }
-        if (e.name == "annot" || e.name == "flush" || e.name == "compare") {
+        if (e.name == "annot" || e.name == "flush" || e.name == "compare" || e.name == "merge") {
           uint32_t dst = fresh(e.name);
           Insn in;
           in.op = Op::Annot;
@@ -965,6 +965,68 @@ struct Lowerer {
           in.note = e.op;
           if (e.name == "flush") in.imm = 1;
           else if (e.name == "compare") in.imm = 2;
+          else if (e.name == "merge") in.imm = 3;
+          put(in);
+          return dst;
+        }
+        if (e.name == "code" || e.name == "segment" || e.name == "index") {
+          if (!fn_of) throw Fail("bytecode", "no function table", e.line, e.col);
+          auto found = fn_of->find(e.op);
+          if (found == fn_of->end()) throw Fail("bytecode", "'" + e.op + "' is not declared", e.line, e.col);
+          if (e.args.empty() || !e.args[0]) throw Fail("bytecode", e.name + " wants an array", e.line, e.col);
+          uint32_t dst = fresh(e.name);
+          Insn in;
+          in.op = Op::Self;
+          in.atom = unit->atom_i32;
+          in.dst = dst;
+          in.lhs = emit_expr(*e.args[0]);
+          in.rhs = found->second;
+          in.imm = e.name == "code" ? 0 : e.name == "segment" ? 1 : 3;
+          in.note = e.op;
+          in.line = e.line;
+          if (e.args.size() >= 2) {
+            if (!e.args[1]) throw Fail("bytecode", e.name + " wants an i32 count", e.line, e.col);
+            in.args.push_back(emit_expr(*e.args[1]));
+          } else {
+            in.imm_lo = e.bits;
+          }
+          put(in);
+          return dst;
+        }
+        if (e.name == "halt") {
+          if (!fn_of) throw Fail("bytecode", "no function table", e.line, e.col);
+          auto cut = e.op.find('\n');
+          std::string parent = e.op.substr(0, cut);
+          std::string child = cut == std::string::npos ? "" : e.op.substr(cut + 1);
+          auto a = fn_of->find(parent);
+          auto b = fn_of->find(child);
+          if (a == fn_of->end()) throw Fail("bytecode", "'" + parent + "' is not declared", e.line, e.col);
+          if (b == fn_of->end()) throw Fail("bytecode", "'" + child + "' is not declared", e.line, e.col);
+          const Function* live = nullptr;
+          const Function* next = nullptr;
+          for (const Function& f : unit->fns) {
+            if (f.shape.name == parent) live = &f;
+            if (f.shape.name == child) next = &f;
+          }
+          auto same = [](const std::vector<VarShape>& x, const std::vector<VarShape>& y) {
+            if (x.size() != y.size()) return false;
+            for (size_t i = 0; i < x.size(); ++i) {
+              if (!x[i].atom || !y[i].atom || x[i].atom->name != y[i].atom->name) return false;
+            }
+            return true;
+          };
+          if (!live || !next || !same(live->shape.inputs, next->shape.inputs) || !same(live->shape.outputs, next->shape.outputs)) {
+            throw Fail("bytecode", "halt wants the same shape", e.line, e.col);
+          }
+          uint32_t dst = fresh("halt");
+          Insn in;
+          in.op = Op::Self;
+          in.atom = unit->atom_i32;
+          in.dst = dst;
+          in.lhs = a->second;
+          in.rhs = b->second;
+          in.imm = 2;
+          in.line = e.line;
           put(in);
           return dst;
         }
@@ -2000,7 +2062,7 @@ struct Lowerer {
       for (const Insn& in : fn.code) {
         if (in.op == Op::Br || in.op == Op::Jmp || in.op == Op::BrRange || in.op == Op::Call || in.op == Op::Pause ||
             in.op == Op::Fork || in.op == Op::Start || in.op == Op::Trap || in.op == Op::Rel || in.op == Op::Rollback ||
-            in.op == Op::Annot) {
+            in.op == Op::Annot || in.op == Op::Self) {
           throw Fail("bytecode", "a @gpuparallel function is uniform", in.line, 0);
         }
       }
@@ -2036,6 +2098,7 @@ struct Lowerer {
         else if (in.op == Op::Rel) why = "rel";
         else if (in.op == Op::Rollback) why = "rollback";
         else if (in.op == Op::Annot) why = "annot";
+        else if (in.op == Op::Self) why = "self";
         else if (in.op == Op::Addr || in.op == Op::Load || in.op == Op::Store) why = "pointer";
       }
       if (!why.empty()) throw Fail("bytecode", "@inlined function is not pure (" + why + ")", src.body.empty() ? 0 : src.body[0].line, 0);

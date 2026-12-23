@@ -26,7 +26,7 @@ bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
     if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
         in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
         in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate || in.op == Op::Replace ||
-        in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::CoReset || in.op == Op::Rel)
+        in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::Self || in.op == Op::CoReset || in.op == Op::Rel)
       return true;
   }
   return false;
@@ -1728,12 +1728,20 @@ std::string emit_amd64(const Program& prog) {
         case Op::Rel: {
           needs_fail = true;
           saw_host = true;
+          auto enter = [&]() {
+            int id = static_cast<int>(strs.size());
+            strs.push_back(fn.shape.name);
+            out += "    lea .Ltp_s" + std::to_string(id) + "(%rip), %rdi\n";
+            out += "    call tp_rel_enter@PLT\n";
+          };
           auto keep = [&]() {
             out += "    mov %rax, %r11\n";
             out += "    call tp_rel_failed@PLT\n";
             out += "    test %eax, %eax\n";
             out += "    jnz .Ltp_fail\n";
           };
+          enter();
+          out += "    call tp_rel_failed@PLT\n    test %eax, %eax\n    jnz .Ltp_fail\n";
           if (in.imm == 0) {
             int id = static_cast<int>(strs.size());
             strs.push_back(in.note);

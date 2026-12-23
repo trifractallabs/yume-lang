@@ -1,0 +1,12 @@
+fn other in[] out[i32] {
+  return 4;
+}
+fn next in[] out[i32] {
+  return 5;
+}
+fn main in[] out[i32] {
+  i32 h = halt in["other", "next"];
+  if h != 1 { return 1; }
+  if other in[] != 5 { return 2; }
+  return 0;
+}

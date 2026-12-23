@@ -10,12 +10,33 @@
 #include <fstream>
 #include <sstream>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <sys/wait.h>
 #include <unordered_map>
 #include <vector>
 
+extern "C" {
+char* tp_rel_export(const char* seg);
+int tp_rel_import(const char* text);
+int tp_rel_merge(const char* seg, const char* base, const char* theirs);
+const char* tp_rel_error(void);
+}
+
 namespace tp {
+
+std::string body_text(const BcFunc& fn) {
+  std::ostringstream o;
+  for (const Insn& in : fn.code) {
+    o << arch_op_name(in.op);
+    o << " t" << in.dst << " t" << in.lhs << " t" << in.rhs;
+    o << " imm " << static_cast<int64_t>(in.imm);
+    if (in.op == Op::BrRange) o << " lo " << static_cast<int64_t>(in.imm_lo) << " hi " << static_cast<int64_t>(in.imm_hi);
+    o << "\n";
+  }
+  return o.str();
+}
+
 namespace {
 
 struct Sh {
@@ -66,18 +87,6 @@ int rets_of(const BcFunc& fn) {
   return n;
 }
 
-std::string body_of(const BcFunc& fn) {
-  std::ostringstream o;
-  for (const Insn& in : fn.code) {
-    o << arch_op_name(in.op);
-    o << " t" << in.dst << " t" << in.lhs << " t" << in.rhs;
-    o << " imm " << static_cast<int64_t>(in.imm);
-    if (in.op == Op::BrRange) o << " lo " << static_cast<int64_t>(in.imm_lo) << " hi " << static_cast<int64_t>(in.imm_hi);
-    o << "\n";
-  }
-  return o.str();
-}
-
 bool same_boundary(const BcFunc& a, const BcFunc& b) {
   return a.shape.inputs.size() == b.shape.inputs.size() && a.shape.outputs.size() == b.shape.outputs.size() &&
          rets_of(a) == rets_of(b);
@@ -95,16 +104,32 @@ std::string blob(const std::string& repo, const std::string& text) {
   return hash;
 }
 
-std::string tree_of(const std::string& repo, const std::string& hash) {
+std::string tree_of(const std::string& repo, const std::string& body_hash, const std::string& seg_hash) {
   std::string path = repo + ".tree";
   {
     std::ofstream out(path);
     if (!out) throw Fail("mutate", "cannot write " + path, 0, 0);
-    out << "100644 blob " << hash << "\tbody\n";
+    out << "100644 blob " << body_hash << "\tbody\n";
+    out << "100644 blob " << seg_hash << "\tseg\n";
   }
   std::string id = git(repo, "mktree < " + quote(path));
   std::filesystem::remove(path);
   return id;
+}
+
+std::string seg_text(const std::string& name) {
+  char* raw = tp_rel_export(name.c_str());
+  if (!raw) throw Fail("mutate", tp_rel_error() && tp_rel_error()[0] ? tp_rel_error() : "rel snapshot", 0, 0);
+  std::string text(raw);
+  std::free(raw);
+  return text;
+}
+
+std::string seg_at(const std::string& repo, const std::string& commit) {
+  Sh out = run("git --git-dir=" + quote(repo) + " show " + commit + ":seg");
+  if (out.code != 0) return "";
+  if (!out.text.empty() && out.text.back() != '\n') out.text.push_back('\n');
+  return out.text;
 }
 
 std::string diff_path(const std::string& src) {
@@ -185,7 +210,7 @@ void refresh_diff(const std::string& src, const std::string& only = "") {
   } else {
     std::unordered_map<std::string, std::string> cmp;
     for (const auto& kv : g_section) {
-      if (kv.first.compare(0, 8, "compare ") == 0) cmp.insert(kv);
+      if (kv.first.compare(0, 8, "compare ") == 0 || kv.first.compare(0, 6, "merge ") == 0) cmp.insert(kv);
     }
     g_section.clear();
     Sh refs = run("git --git-dir=" + quote(repo) + " for-each-ref --format='%(refname:short)' refs/heads/fn");
@@ -217,7 +242,7 @@ void keep_tips(const std::string& repo, const std::vector<std::string>& tips, co
     if (!seen) parents.push_back(tip);
   }
   if (parents.empty()) return;
-  std::string cmd = "commit-tree " + tree_of(repo, blob(repo, why_line(why) + "\n"));
+  std::string cmd = "commit-tree " + tree_of(repo, blob(repo, why_line(why) + "\n"), blob(repo, "seg oplog\n"));
   for (const std::string& parent : parents) cmd += " -p " + parent;
   cmd += " -m " + quote(why_line(why));
   std::string id = git(repo, cmd);
@@ -283,14 +308,15 @@ void write_forks(const Program& before, const Program& after, const std::string&
       if (fn.shape.name == old.shape.name) now = &fn;
     }
     if (!now) continue;
-    std::string was = body_of(old);
-    std::string got = body_of(*now);
+    std::string was = body_text(old);
+    std::string got = body_text(*now);
     if (was == got || !same_boundary(old, *now)) continue;
     std::string name = branch_of(old.shape.name);
-    std::string parent = git(repo, "commit-tree " + tree_of(repo, blob(repo, was)) + " -m " + quote("parent " + name));
+    std::string snap = seg_text(old.shape.name);
+    std::string parent = git(repo, "commit-tree " + tree_of(repo, blob(repo, was), blob(repo, snap)) + " -m " + quote("parent " + name));
     std::string msg = "mutate " + name + " in " + std::to_string(old.shape.inputs.size()) + " out " +
                       std::to_string(old.shape.outputs.size()) + " rets " + std::to_string(rets_of(old));
-    std::string child = git(repo, "commit-tree " + tree_of(repo, blob(repo, got)) + " -p " + parent + " -m " + quote(msg) +
+    std::string child = git(repo, "commit-tree " + tree_of(repo, blob(repo, got), blob(repo, snap)) + " -p " + parent + " -m " + quote(msg) +
                                        " -m " + quote("why: eval"));
     git(repo, "update-ref refs/heads/fn/" + name + " " + child);
     keep_tips(repo, {child}, "eval");
@@ -305,8 +331,8 @@ int fork_live(const Program& prog, uint32_t parent, uint32_t child, const std::s
   const BcFunc& now = prog.fns[child];
   if (old.shape.inputs.size() != now.shape.inputs.size() || old.shape.outputs.size() != now.shape.outputs.size()) return 0;
   if (keep_rets && rets_of(old) != rets_of(now)) return 0;
-  std::string was = body_of(old);
-  std::string got = body_of(now);
+  std::string was = body_text(old);
+  std::string got = body_text(now);
   if (was == got) return 0;
   Sh have = run("git --version");
   if (have.code != 0) throw Fail("mutate", "git is required", 0, 0);
@@ -317,18 +343,19 @@ int fork_live(const Program& prog, uint32_t parent, uint32_t child, const std::s
   }
   arm_repo(repo);
   std::string name = branch_of(old.shape.name);
+  std::string snap = seg_text(old.shape.name);
   std::string ref = "refs/heads/fn/" + name;
   Sh tip = run("git --git-dir=" + quote(repo) + " rev-parse --verify " + ref);
   std::string base;
   if (tip.code == 0 && !tip.text.empty()) {
     base = tip.text;
   } else {
-    base = git(repo, "commit-tree " + tree_of(repo, blob(repo, was)) + " -m " + quote("parent " + name));
+    base = git(repo, "commit-tree " + tree_of(repo, blob(repo, was), blob(repo, snap)) + " -m " + quote("parent " + name));
   }
   std::string msg = "mutate " + name + " in " + std::to_string(old.shape.inputs.size()) + " out " +
                     std::to_string(old.shape.outputs.size()) + " rets " + std::to_string(rets_of(old));
   if (!note.empty()) msg += " " + note;
-  std::string second = git(repo, "commit-tree " + tree_of(repo, blob(repo, got)) + " -p " + base + " -m " + quote(msg) +
+  std::string second = git(repo, "commit-tree " + tree_of(repo, blob(repo, got), blob(repo, snap)) + " -p " + base + " -m " + quote(msg) +
                                       " -m " + quote(why_line(note)));
   keep_tips(repo, {second}, note.empty() ? "mutate" : note);
   git(repo, "update-ref " + ref + " " + second);
@@ -348,6 +375,11 @@ int rollback_record(const std::string& src, const std::string& name) {
   arm_repo(repo);
   keep_tips(repo, {tip.text}, "rollback");
   git(repo, "update-ref " + ref + " " + parent.text);
+  std::string snap = seg_at(repo, parent.text);
+  if (!snap.empty() && !tp_rel_import(snap.c_str())) {
+    git(repo, "update-ref " + ref + " " + tip.text);
+    throw Fail("mutate", tp_rel_error() && tp_rel_error()[0] ? tp_rel_error() : "rel snapshot", 0, 0);
+  }
   refresh_diff(src, branch_of(name));
   return 1;
 }
@@ -413,6 +445,35 @@ int flush_annot(const Program& prog, const std::string& src) {
   write_flow_stored(prog, src);
   publish_sections(src, true);
   return 1;
+}
+
+bool body_tracked(const std::string& name) { return g_hist.find(name) != g_hist.end(); }
+
+int merge_live(const std::string& src, const std::string& name) {
+  if (src.empty()) return 0;
+  std::string repo = src + ".tpth_fork.git";
+  if (!std::filesystem::exists(repo)) return 0;
+  std::string branch = branch_of(name);
+  Sh tip = run("git --git-dir=" + quote(repo) + " rev-parse --verify refs/heads/fn/" + branch);
+  if (tip.code != 0 || tip.text.empty()) return 0;
+  Sh parent = run("git --git-dir=" + quote(repo) + " rev-parse --verify " + tip.text + "^");
+  std::string base = parent.code == 0 ? seg_at(repo, parent.text) : "";
+  if (base.empty()) base = "seg " + name + "\n";
+  std::string theirs = seg_at(repo, tip.text);
+  if (theirs.empty()) return 0;
+  int got = tp_rel_merge(name.c_str(), base.c_str(), theirs.c_str());
+  if (got < 0) throw Fail("mutate", tp_rel_error() && tp_rel_error()[0] ? tp_rel_error() : "rel snapshot", 0, 0);
+  std::ostringstream sec;
+  sec << "<<<diff>>>\n";
+  sec << "fn " << branch << "\n";
+  sec << "commit " << tip.text << "\n";
+  sec << "parent " << (parent.code == 0 ? parent.text : "-") << "\n";
+  sec << "why: merge\n";
+  sec << "result " << got << "\n";
+  sec << "<<<end>>>\n";
+  g_section["merge " + branch] = sec.str();
+  publish_sections(src, false);
+  return got;
 }
 
 bool atoms_match(const FnShape& a, const FnShape& b) {
@@ -552,7 +613,7 @@ void apply_rewrites(Program& prog, const std::string& src) {
     if (!atoms_match(parent.shape, child.shape) || rets_of(parent) != rets_of(child)) {
       throw Fail("mutate", "rewrite changes the signature of " + parent.shape.name, 0, 0);
     }
-    if (body_of(parent) == body_of(child)) throw Fail("mutate", "not a rewrite of " + parent.shape.name, 0, 0);
+    if (body_text(parent) == body_text(child)) throw Fail("mutate", "not a rewrite of " + parent.shape.name, 0, 0);
     bool use_child = false;
     std::string note = race_note(prog, req.parent, req.child, use_child);
     if (fork_live(prog, req.parent, req.child, src, note) != 1) throw Fail("mutate", "fork was not stored", 0, 0);

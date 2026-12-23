@@ -533,7 +533,8 @@ struct Binder {
     }
     fn.shape.name = qname;
     if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace" || raw == "rollback" ||
-                    raw == "annot" || raw == "flush" || raw == "compare" || raw == "ref" || raw == "link" || raw == "origin" ||
+                    raw == "annot" || raw == "flush" || raw == "compare" || raw == "merge" || raw == "code" ||
+                    raw == "segment" || raw == "halt" || raw == "index" || raw == "ref" || raw == "link" || raw == "origin" ||
                     raw == "dest" || raw == "dir" || raw == "strength" || raw == "pattern" || raw == "kind" || raw == "walk" ||
                     raw == "edit" || raw == "seal" || raw == "setstrength" || raw == "setpattern" || raw == "setkind" ||
                     raw == "admit")) {
@@ -1633,6 +1634,67 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
       throw Fail("bind", "compare wants a function", c.cur().line, c.cur().col);
     }
     node->op = left + "\n" + c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
+    return node;
+  }
+  if (name.text == "merge") {
+    if (!as_value) throw Fail("bind", "merge has a result", name.line, name.col);
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "merge wants a function", c.cur().line, c.cur().col);
+    }
+    node->op = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = types.find("i32");
+    return node;
+  }
+  if (name.text == "code" || name.text == "segment" || name.text == "index") {
+    if (!as_value) throw Fail("bind", name.text + " has a result", name.line, name.col);
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", name.text + " wants a function", c.cur().line, c.cur().col);
+    }
+    node->op = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::Comma, ",");
+    if (c.cur().kind == TokenKind::Ident) {
+      auto found = locals.find(c.cur().text);
+      if (found != locals.end() && found->second.length > 0 && found->second.atom && found->second.atom->name == "i32") {
+        uint64_t len = 0;
+        auto data = take_i32_array(name.text.c_str(), len);
+        c.expect(TokenKind::RBracket, "]");
+        node->bits = len;
+        node->args.push_back(std::move(data));
+        node->atom = types.find("i32");
+        return node;
+      }
+    }
+    auto ptr = expr(nullptr);
+    if (!ptr->atom || ptr->atom->family != Family::Pointer || !ptr->atom->pointee || ptr->atom->pointee->name != "i32") {
+      throw Fail("bind", name.text + " wants an i32 array", name.line, name.col);
+    }
+    c.expect(TokenKind::Comma, ",");
+    auto cap = expr(types.find("i32"));
+    if (!cap->atom || cap->atom->name != "i32") throw Fail("bind", name.text + " wants an i32 count", name.line, name.col);
+    c.expect(TokenKind::RBracket, "]");
+    node->args.push_back(std::move(ptr));
+    node->args.push_back(std::move(cap));
+    node->atom = types.find("i32");
+    return node;
+  }
+  if (name.text == "halt") {
+    if (!as_value) throw Fail("bind", "halt has a result", name.line, name.col);
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "halt wants the live function", c.cur().line, c.cur().col);
+    }
+    std::string parent = c.cur().text;
+    ++c.i;
+    c.expect(TokenKind::Comma, ",");
+    if (c.cur().kind != TokenKind::String || c.cur().text.empty()) {
+      throw Fail("bind", "halt wants the new function", c.cur().line, c.cur().col);
+    }
+    node->op = parent + "\n" + c.cur().text;
     ++c.i;
     c.expect(TokenKind::RBracket, "]");
     node->atom = types.find("i32");

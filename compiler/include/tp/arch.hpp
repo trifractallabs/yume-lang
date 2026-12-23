@@ -173,6 +173,7 @@ inline uint32_t arch_bit(Op op) {
     case Op::Rel:
     case Op::Rollback:
     case Op::Annot:
+    case Op::Self:
       return 0;
   }
   return 0;
@@ -286,6 +287,8 @@ inline const char* arch_op_name(Op op) {
       return "rollback";
     case Op::Annot:
       return "annot";
+    case Op::Self:
+      return "self";
     default:
       return "op";
   }
@@ -350,7 +353,11 @@ inline void arch_require(Target target, const Insn& in) {
     throw Fail(target_name(target), "rollback is a host record", in.line, 0);
   }
   if (in.op == Op::Annot) {
-    throw Fail(target_name(target), "annot is a host record", in.line, 0);
+    const char* why = in.imm == 3 ? "merge is a host record" : "annot is a host record";
+    throw Fail(target_name(target), why, in.line, 0);
+  }
+  if (in.op == Op::Self) {
+    throw Fail(target_name(target), "self is a host record", in.line, 0);
   }
   if (target == Target::Amd64 && amd64_host_op(in.op)) return;
   if (target == Target::Amd64 && in.op == Op::Rel) return;

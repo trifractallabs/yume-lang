@@ -539,6 +539,48 @@ test: tpcc
 	./tpcc --asm /tmp/tpcc_relopaque.s tests/relopaque.tpth_s
 	gcc -o /tmp/tpcc_relopaque /tmp/tpcc_relopaque.s rt_rel.o
 	set +e; /tmp/tpcc_relopaque; code=$$?; set -e; test $$code -ne 0
+	if ./tpcc --run tests/relown.tpth_s >/tmp/tpcc_relown.err 2>&1; then echo 'foreign rel was written'; exit 1; fi
+	grep -q 'rel owned by hot' /tmp/tpcc_relown.err
+	rm -rf tests/relseg.tpth_s.tpth_fork.git
+	./tpcc --run tests/relseg.tpth_s | grep -qx 'result 0'
+	rm -rf tests/relseg.tpth_s.tpth_fork.git
+	rm -f tests/relseg.tpth_d tests/relseg.tpth_f tests/relseg.tpth_fh
+	rm -rf tests/relmerge.tpth_s.tpth_fork.git
+	./tpcc --run tests/relmerge.tpth_s | grep -qx 'result 0'
+	grep -q 'why: merge' tests/relmerge.tpth_d
+	rm -rf tests/relmerge.tpth_s.tpth_fork.git
+	rm -f tests/relmerge.tpth_d tests/relmerge.tpth_f tests/relmerge.tpth_fh
+	if ./tpcc --asm /tmp/tpcc_mergehost.s tests/mergehost.tpth_s >/tmp/tpcc_mergehost.err 2>&1; then echo 'listing accepted merge'; exit 1; fi
+	grep -q 'merge is a host record' /tmp/tpcc_mergehost.err
+	rm -f /tmp/tpcc_mergehost.s
+	rm -rf tests/selfread.tpth_s.tpth_fork.git
+	rm -f tests/selfread.tpth_d tests/selfread.tpth_f tests/selfread.tpth_fh
+	./tpcc --run tests/selfread.tpth_s | grep -qx 'result 0'
+	grep -q 'why: halt' tests/selfread.tpth_d
+	rm -rf tests/selfread.tpth_s.tpth_fork.git
+	rm -f tests/selfread.tpth_d tests/selfread.tpth_f tests/selfread.tpth_fh
+	./tpcc --run tests/selfidle.tpth_s | grep -qx 'result 0'
+	rm -rf tests/selfswap.tpth_s.tpth_fork.git
+	rm -f tests/selfswap.tpth_d tests/selfswap.tpth_f tests/selfswap.tpth_fh
+	./tpcc --run tests/selfswap.tpth_s | grep -qx 'result 0'
+	grep -q 'why: halt' tests/selfswap.tpth_d
+	rm -rf tests/selfswap.tpth_s.tpth_fork.git
+	rm -f tests/selfswap.tpth_d tests/selfswap.tpth_f tests/selfswap.tpth_fh
+	if ./tpcc --run tests/selfbusy.tpth_s >/tmp/tpcc_selfbusy.err 2>&1; then echo 'halted a caller'; exit 1; fi
+	grep -q 'halt of a running function' /tmp/tpcc_selfbusy.err
+	if ./tpcc --run tests/selfsmall.tpth_s >/tmp/tpcc_selfsmall.err 2>&1; then echo 'short buffer accepted code'; exit 1; fi
+	grep -q 'code does not fit' /tmp/tpcc_selfsmall.err
+	if ./tpcc --asm /tmp/tpcc_selfhost.s tests/selfhost.tpth_s >/tmp/tpcc_selfhost.err 2>&1; then echo 'listing accepted self'; exit 1; fi
+	grep -q 'self is a host record' /tmp/tpcc_selfhost.err
+	rm -f /tmp/tpcc_selfhost.s
+	./tpcc --run tests/indexread.tpth_s | grep -qx 'result 0'
+	rm -f tests/indexread.tpth_f tests/indexread.tpth_fh tests/indexread.tpth_d
+	if ./tpcc --run tests/indexsmall.tpth_s >/tmp/tpcc_indexsmall.err 2>&1; then echo 'short buffer accepted index'; exit 1; fi
+	grep -q 'index does not fit' /tmp/tpcc_indexsmall.err
+	rm -f tests/indexsmall.tpth_f tests/indexsmall.tpth_fh tests/indexsmall.tpth_d
+	if ./tpcc --asm /tmp/tpcc_indexhost.s tests/indexhost.tpth_s >/tmp/tpcc_indexhost.err 2>&1; then echo 'listing accepted index'; exit 1; fi
+	grep -q 'self is a host record' /tmp/tpcc_indexhost.err
+	rm -f /tmp/tpcc_indexhost.s tests/indexhost.tpth_f tests/indexhost.tpth_fh tests/indexhost.tpth_d
 
 clean:
 	rm -f tpcc

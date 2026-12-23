@@ -1,0 +1,4 @@
+fn main in[] out[i32] {
+  i32 buf[8];
+  return index in["main", buf];
+}

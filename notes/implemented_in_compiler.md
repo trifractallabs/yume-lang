@@ -64,7 +64,7 @@ Tokenize, bind against the type map, lower to typed three-address bytecode, cons
 | `rng` `rand` `randf` | yes. `tp_rng_new`, `tp_rng_clone`, `tp_rand_range`, `tp_randf` in `rt_rng.o`. |
 | `rel` | yes. `rt_rel.o`. A handle, not a `T*`. Direction `1` `2` `3`. Sealed and opaque writes fail. Gated writes return `0`. |
 | `rollback` | no. `rollback is a host record`. The listing does not rebuild `.tpth_f`. |
-| `annot` `flush` `compare` | no. `annot is a host record`. |
+| `annot` `flush` `compare` `merge` | no. `annot is a host record`, or `merge is a host record`. |
 | `dpbusd` | yes. `vpdpbusd`, then `movd`. |
 | `min` `max` `clamp` `abs` `swap` | yes, lowered to compare and move |
 

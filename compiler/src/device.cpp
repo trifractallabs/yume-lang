@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -30,6 +31,7 @@ double tp_randf(TpRng* r);
 int32_t tp_dpbusd(uint32_t a, uint32_t b, int32_t acc);
 int tp_rel_failed(void);
 const char* tp_rel_error(void);
+void tp_rel_enter(const char* name);
 uint64_t tp_rel_ref(const char* name);
 uint64_t tp_rel_link(uint32_t origin, uint32_t dest, int32_t dir);
 int64_t tp_rel_origin(uint64_t h);
@@ -45,6 +47,7 @@ int tp_rel_setpattern(uint64_t h, double v);
 int tp_rel_setkind(uint64_t h, int32_t kind);
 int tp_rel_seal(uint64_t h);
 int tp_rel_admit(uint64_t h);
+char* tp_rel_export(const char* seg);
 }
 
 uint64_t mask_bits(int bits) {
@@ -72,6 +75,57 @@ int find_fn(const Program& prog, const std::string& name) {
     if (prog.fns[i].shape.name == name) return static_cast<int>(i);
   }
   return -1;
+}
+
+struct Restart {
+  int index = -1;
+  int child = -1;
+  std::vector<uint64_t> args;
+};
+
+thread_local std::vector<int> g_run;
+
+struct RunPush {
+  explicit RunPush(int index) { g_run.push_back(index); }
+  ~RunPush() { g_run.pop_back(); }
+};
+
+bool running_fn(int index) {
+  for (int cur : g_run)
+    if (cur == index) return true;
+  return false;
+}
+
+bool same_ends(const BcFunc& a, const BcFunc& b) {
+  auto same = [](const std::vector<VarShape>& x, const std::vector<VarShape>& y) {
+    if (x.size() != y.size()) return false;
+    for (size_t i = 0; i < x.size(); ++i) {
+      if (!x[i].atom || !y[i].atom || x[i].atom->name != y[i].atom->name) return false;
+    }
+    return true;
+  };
+  return same(a.shape.inputs, b.shape.inputs) && same(a.shape.outputs, b.shape.outputs);
+}
+
+const BcFunc& shown_fn(const Program& prog, Jit* jit, int index) {
+  if (jit && index >= 0 && static_cast<size_t>(index) < jit->slot.size() && jit->slot[static_cast<size_t>(index)].body)
+    return *jit->slot[static_cast<size_t>(index)].body;
+  return prog.fns[static_cast<size_t>(index)];
+}
+
+void drop_native(Jit* jit, int index) {
+  if (!jit || index < 0 || static_cast<size_t>(index) >= jit->slot.size()) return;
+  JitSlot& slot = jit->slot[static_cast<size_t>(index)];
+  slot.body.reset();
+  slot.dirty = false;
+  slot.code = nullptr;
+  slot.held = false;
+}
+
+void commit_halt(Program& prog, int parent, int child, Jit* jit, const std::string& fork_src) {
+  install_body(prog.fns[static_cast<size_t>(parent)], prog.fns[static_cast<size_t>(child)]);
+  drop_native(jit, parent);
+  if (!fork_src.empty()) write_flow(prog, fork_src);
 }
 
 uint64_t host_threads() {
@@ -334,7 +388,7 @@ bool shares_cells(const Program& prog, int idx, std::vector<char>& seen) {
     if (in.op == Op::Print || in.op == Op::Lock || in.op == Op::Unlock || in.op == Op::Store || in.op == Op::Load ||
         in.op == Op::Addr || in.op == Op::Pause || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Watch ||
         in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp || in.op == Op::Mutate ||
-        in.op == Op::Replace || in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::CoReset || in.op == Op::Rel) {
+        in.op == Op::Replace || in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::Self || in.op == Op::CoReset || in.op == Op::Rel) {
       return true;
     }
   }
@@ -351,12 +405,16 @@ bool lane_private(const Program& prog, int idx) {
 }
 
 uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit,
+                const std::string& fork_src);
+
+uint64_t run_once(Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit,
                 const std::string& fork_src) {
   const BcFunc& fn = (jit && index >= 0 && static_cast<size_t>(index) < jit->slot.size() && jit->slot[static_cast<size_t>(index)].body)
                          ? *jit->slot[static_cast<size_t>(index)].body
                          : prog.fns[static_cast<size_t>(index)];
   note_call(active, prog, caller, index);
   if (args.size() != fn.shape.inputs.size()) throw Fail("interpret", fn.shape.name + " argument count", 0, 0);
+  RunPush pushed(index);
   std::vector<int> at(1, -1);
   for (size_t i = 0; i < fn.code.size(); ++i) {
     if (fn.code[i].op != Op::Label) continue;
@@ -912,10 +970,12 @@ uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int
         break;
       }
       case Op::Rel: {
+        tp_rel_enter(fn.shape.name.c_str());
         auto died = [&]() {
           if (!tp_rel_failed()) return false;
           throw Fail("interpret", tp_rel_error(), in.line, 0);
         };
+        if (died()) break;
         auto i32s = [&](uint32_t s) { return static_cast<uint32_t>(static_cast<int32_t>(at_slot(s))); };
         auto f64s = [&](uint32_t s) {
           uint64_t bits = at_slot(s);
@@ -981,7 +1041,14 @@ uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int
         }
         int done = 0;
         BcFunc cur = prog.fns[static_cast<size_t>(find)];
+        bool tracked = body_tracked(in.note);
         for (int step = 0; step < steps; ++step) {
+          if (!tracked) {
+            int moved = fork_src.empty() ? 0 : rollback_record(fork_src, in.note);
+            if (!moved) break;
+            ++done;
+            continue;
+          }
           BcFunc old;
           if (!rollback_body(in.note, cur, old)) break;
           int moved = fork_src.empty() ? 0 : rollback_record(fork_src, in.note);
@@ -997,7 +1064,7 @@ uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int
           note_slot(in.dst, in.line);
           break;
         }
-        prog.fns[static_cast<size_t>(find)] = std::move(cur);
+        if (tracked) prog.fns[static_cast<size_t>(find)] = std::move(cur);
         if (static_cast<size_t>(find) < jit->slot.size()) {
           JitSlot& slot = jit->slot[static_cast<size_t>(find)];
           slot.body.reset();
@@ -1022,9 +1089,77 @@ uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int
           std::string left = in.note.substr(0, cut);
           std::string right = cut == std::string::npos ? "" : in.note.substr(cut + 1);
           at_slot(in.dst) = static_cast<uint64_t>(compare_live(fork_src, left, right));
+        } else if (in.imm == 3) {
+          at_slot(in.dst) = static_cast<uint64_t>(merge_live(fork_src, in.note));
         } else {
           throw Fail("interpret", "annot opcode", in.line, 0);
         }
+        note_slot(in.dst, in.line);
+        break;
+      }
+      case Op::Self: {
+        if (in.imm == 2) {
+          int parent = static_cast<int>(in.lhs);
+          int child = static_cast<int>(in.rhs);
+          if (parent < 0 || child < 0 || static_cast<size_t>(parent) >= prog.fns.size() ||
+              static_cast<size_t>(child) >= prog.fns.size()) {
+            throw Fail("interpret", "halt wants a function", in.line, 0);
+          }
+          const BcFunc& was = shown_fn(prog, jit, parent);
+          const BcFunc& now = prog.fns[static_cast<size_t>(child)];
+          if (!same_ends(was, now)) throw Fail("interpret", "halt wants the same shape", in.line, 0);
+          if (parent != index && running_fn(parent)) throw Fail("interpret", "halt of a running function", in.line, 0);
+          if (body_text(was) == body_text(now)) {
+            at_slot(in.dst) = 0;
+            note_slot(in.dst, in.line);
+            break;
+          }
+          if (!fork_src.empty()) {
+            int recorded = fork_live(prog, static_cast<uint32_t>(parent), static_cast<uint32_t>(child), fork_src, "halt", false);
+            if (!recorded) {
+              at_slot(in.dst) = 0;
+              note_slot(in.dst, in.line);
+              break;
+            }
+          }
+          if (parent == index) throw Restart{index, child, args};
+          commit_halt(prog, parent, child, jit, fork_src);
+          at_slot(in.dst) = 1;
+          note_slot(in.dst, in.line);
+          break;
+        }
+        int which = static_cast<int>(in.rhs);
+        if (which < 0 || static_cast<size_t>(which) >= prog.fns.size()) throw Fail("interpret", "no such function", in.line, 0);
+        std::string text;
+        if (in.imm == 0) {
+          text = body_text(shown_fn(prog, jit, which));
+        } else if (in.imm == 1) {
+          char* raw = tp_rel_export(prog.fns[static_cast<size_t>(which)].shape.name.c_str());
+          if (!raw) throw Fail("interpret", tp_rel_error() ? tp_rel_error() : "rel segment", in.line, 0);
+          text = raw;
+          std::free(raw);
+        } else if (in.imm == 3) {
+          text = flow_text(prog, static_cast<uint32_t>(which));
+        } else {
+          throw Fail("interpret", "self opcode", in.line, 0);
+        }
+        uint64_t addr = at_slot(in.lhs);
+        uint64_t cap = in.args.empty() ? in.imm_lo : static_cast<uint64_t>(static_cast<int32_t>(at_slot(in.args[0])));
+        uint64_t n = static_cast<uint64_t>(text.size());
+        if (static_cast<int64_t>(cap) < 0 || n > cap || (n > 0 && (addr == 0 || addr >= mem.cell.size() || n > mem.cell.size() - addr))) {
+          const char* why = "self does not fit";
+          if (in.imm == 0) why = "code does not fit";
+          else if (in.imm == 1) why = "segment does not fit";
+          else if (in.imm == 3) why = "index does not fit";
+          throw Fail("interpret", why, in.line, 0);
+        }
+        for (uint64_t i = 0; i < n; ++i) {
+          uint32_t abs = static_cast<uint32_t>(addr + i);
+          mem.cell[abs] = static_cast<unsigned char>(text[static_cast<size_t>(i)]);
+          if (mem.flag[abs] & kFlagTracked) mem.live[abs] = 1;
+          remember(abs);
+        }
+        at_slot(in.dst) = n;
         note_slot(in.dst, in.line);
         break;
       }
@@ -1044,6 +1179,21 @@ uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int
   }
   if (fn.shape.outputs.empty()) return 0;
   throw Fail("interpret", "'" + fn.shape.name + "' did not return", 0, 0);
+}
+
+uint64_t run_fn(Program& prog, int index, const std::vector<uint64_t>& args, int caller, Active* active, Mem& mem, Jit* jit,
+                const std::string& fork_src) {
+  std::vector<uint64_t> live = args;
+  for (int spin = 0;; ++spin) {
+    if (spin >= 64) throw Fail("interpret", "halt did not settle", 0, 0);
+    try {
+      return run_once(prog, index, live, caller, active, mem, jit, fork_src);
+    } catch (const Restart& r) {
+      if (r.index != index) throw Fail("interpret", "halt of a running function", 0, 0);
+      commit_halt(prog, index, r.child, jit, fork_src);
+      live = r.args;
+    }
+  }
 }
 
 }  // namespace

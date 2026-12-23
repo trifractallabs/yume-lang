@@ -17,7 +17,7 @@ enum class Op : uint16_t {
   /* SlotAdd is an address plus a slot count. The interpreter adds cells.
      amd64 subtracts bytes (count * 8): the frame grows downward. */
   SlotAdd, Clock, Watch, SaveBmp, LoadBytes, LoadBmp, Mutate, CoReset, Pause,
-  RngNew, Rand, Randf, Dpbusd, Replace, Rel, Rollback, Annot
+  RngNew, Rand, Randf, Dpbusd, Replace, Rel, Rollback, Annot, Self
 };
 
 /* Slot flags. Tracked scalars can be absent. Ephemeral becomes empty after one read. */

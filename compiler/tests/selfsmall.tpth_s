@@ -1,0 +1,4 @@
+fn main in[] out[i32] {
+  i32 buf[4];
+  return code in["main", buf];
+}

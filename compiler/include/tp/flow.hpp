@@ -29,4 +29,10 @@ void write_flow_stored(const Program& prog, const std::string& source_path);
    ram residence. */
 void publish_text(const std::string& stored, const std::string& text, bool force_disk);
 
+/* The human flow record of one function, rebuilt from the bytecode. The same
+   lines a publish writes for that function and for the hidden loops it owns:
+   effect, callers, blocks, edges, and the attribute marks. Not a file, and
+   not a generation stamp. */
+std::string flow_text(const Program& prog, uint32_t fn);
+
 }  // namespace tp

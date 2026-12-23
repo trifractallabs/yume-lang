@@ -207,7 +207,7 @@ void drop_unread(BcFunc& fn, int& dropped) {
     bool side = in.op == Op::Ret || in.op == Op::Store || in.op == Op::Call || in.op == Op::Print || in.op == Op::Trap ||
                 in.op == Op::StaticInit || in.op == Op::Fork || in.op == Op::Start || in.op == Op::Lock || in.op == Op::Unlock ||
                 in.op == Op::Watch || in.op == Op::SaveBmp || in.op == Op::LoadBytes || in.op == Op::LoadBmp ||
-                in.op == Op::Mutate || in.op == Op::Replace || in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::CoReset || in.op == Op::RngNew || in.op == Op::Rand || in.op == Op::Randf ||
+                in.op == Op::Mutate || in.op == Op::Replace || in.op == Op::Rollback || in.op == Op::Annot || in.op == Op::Self || in.op == Op::CoReset || in.op == Op::RngNew || in.op == Op::Rand || in.op == Op::Randf ||
                 in.op == Op::Dpbusd || in.op == Op::Rel;
     bool live = side || (writes && used[in.dst]);
     if (writes && in.op != Op::Ret) used[in.dst] = 0;
@@ -306,6 +306,11 @@ void drop_unread(BcFunc& fn, int& dropped) {
         break;
       case Op::Rollback:
         if (in.imm == 1 && in.lhs < fn.nslots) used[in.lhs] = 1;
+        break;
+      case Op::Self:
+        if (in.imm != 2 && in.lhs < fn.nslots) used[in.lhs] = 1;
+        for (uint32_t arg : in.args)
+          if (arg < fn.nslots) used[arg] = 1;
         break;
       default:
         if (in.lhs < fn.nslots) used[in.lhs] = 1;

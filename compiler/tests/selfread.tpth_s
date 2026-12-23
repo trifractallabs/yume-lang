@@ -1,0 +1,44 @@
+fn next in[i32* buf, i32 cap] out[i32] {
+  return 0;
+}
+fn live in[i32* buf, i32 cap] out[i32] {
+  i32 a = ref in["A"];
+  i32 b = ref in["B"];
+  rel e = link in[a, b, 1];
+  if e == 0 { return 8; }
+  i32 n = segment in["live", buf, cap];
+  i32 z = 0;
+  i32 o = 1;
+  i32 t = 2;
+  i32 d = 3;
+  if n < 5 { return 1; }
+  if buf[z] != 115 { return 2; }
+  if buf[o] != 101 { return 3; }
+  if buf[t] != 103 { return 4; }
+  if buf[d] != 32 { return 5; }
+  i32 m = code in["live", buf, cap];
+  if m < 4 { return 6; }
+  i32 i = 0;
+  i32 saw = 0;
+  loop {
+    if !(i + 3 < m) { leave; }
+    if buf[i] == 115 {
+      if buf[i + 1] == 101 {
+        if buf[i + 2] == 108 {
+          if buf[i + 3] == 102 {
+            saw = 1;
+            leave;
+          }
+        }
+      }
+    }
+    i = i + 1;
+  }
+  if saw != 1 { return 7; }
+  i32 h = halt in["live", "next"];
+  return h + 9;
+}
+fn main in[] out[i32] {
+  i32 buf[8192];
+  return live in[&buf, 8192];
+}

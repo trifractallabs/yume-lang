@@ -1,0 +1,8 @@
+fn twin in[] out[i32] {
+  i32 n = halt in["twin", "twin"];
+  if n != 0 { return 1; }
+  return 0;
+}
+fn main in[] out[i32] {
+  return twin in[];
+}

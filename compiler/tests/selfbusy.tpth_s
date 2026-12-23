@@ -1,0 +1,9 @@
+fn next in[] out[i32] {
+  return 0;
+}
+fn live in[] out[i32] {
+  return halt in["main", "next"];
+}
+fn main in[] out[i32] {
+  return live in[];
+}

@@ -252,6 +252,12 @@ void reads_of(const Insn& in, uint32_t n, std::vector<int32_t>& out) {
     case Op::Rollback:
       if (in.imm == 1) push_slot(out, in.lhs, n);
       break;
+    case Op::Self:
+      if (in.imm != 2) {
+        push_slot(out, in.lhs, n);
+        for (uint32_t a : in.args) push_slot(out, a, n);
+      }
+      break;
     case Op::Pause:
       push_slot(out, in.lhs, n);
       break;
@@ -313,6 +319,7 @@ int32_t write_of(const Insn& in, uint32_t n) {
     case Op::Replace:
     case Op::Rollback:
     case Op::Annot:
+    case Op::Self:
     case Op::Addr:
     case Op::Load:
     case Op::Start:
@@ -365,6 +372,7 @@ bool host_effect(Op op) {
     case Op::Replace:
     case Op::Rollback:
     case Op::Annot:
+    case Op::Self:
     case Op::Rel:
     case Op::Trap:
     case Op::StaticInit:
@@ -1126,7 +1134,7 @@ int32_t span_of(const Program& prog, const Flow& f, int32_t fn, int32_t insn) {
   return code[static_cast<size_t>(insn)].span;
 }
 
-std::string dump_h(const Program& prog, const Flow& f) {
+std::string dump_h(const Program& prog, const Flow& f, int32_t only) {
   std::ostringstream o;
   o << "tpth_fh 1\n";
   o << "family.kind is two fields. The dot is not one name.\n";
@@ -1144,6 +1152,13 @@ std::string dump_h(const Program& prog, const Flow& f) {
   bool in_loops = false;
   for (int32_t fi = 0; fi < static_cast<int32_t>(f.fns.size()); ++fi) {
     const FnIx& ix = f.fns[static_cast<size_t>(fi)];
+    if (only >= 0) {
+      if (ix.hidden) {
+        if (ix.owner != only) continue;
+      } else if (fi != only) {
+        continue;
+      }
+    }
     if (ix.hidden && !in_loops) {
       o << "<<<start_loop_annot>>>\n";
       in_loops = true;
@@ -1523,9 +1538,10 @@ std::string dump_attr_f(const Program& prog, const Flow& f) {
   return o.str();
 }
 
-std::string dump_attr_h(const Program& prog, const Flow& f) {
+std::string dump_attr_h(const Program& prog, const Flow& f, int32_t only) {
   std::ostringstream o;
   for (int32_t fi = 0; fi < static_cast<int32_t>(prog.fns.size()); ++fi) {
+    if (only >= 0 && fi != only) continue;
     const BcFunc& fn = prog.fns[static_cast<size_t>(fi)];
     auto fn_line = [&](uint8_t mark, int extra) {
       o << "@mark " << mark_name(mark) << " fn " << fi << " " << fn.shape.name;
@@ -1549,6 +1565,11 @@ std::string dump_attr_h(const Program& prog, const Flow& f) {
   for (const CallA& row : f.call) {
     if (row.edge < 0 || static_cast<size_t>(row.edge) >= f.edges.size()) continue;
     const Edge& e = f.edges[static_cast<size_t>(row.edge)];
+    int32_t owner = e.fn;
+    if (e.fn >= 0 && e.fn < static_cast<int32_t>(f.fns.size()) && f.fns[static_cast<size_t>(e.fn)].hidden) {
+      owner = f.fns[static_cast<size_t>(e.fn)].owner;
+    }
+    if (only >= 0 && owner != only) continue;
     const BcFunc* caller = caller_of(prog, f, e.fn);
     if (!caller || row.insn < 0 || static_cast<size_t>(row.insn) >= caller->code.size()) continue;
     const Insn& in = caller->code[static_cast<size_t>(row.insn)];
@@ -1637,7 +1658,7 @@ void write_flow_at(const Program& prog, const std::string& source_path, bool for
   const std::string path_f = stem + ".tpth_f";
   const std::string path_h = stem + ".tpth_fh";
   const std::string body_f = frame(dump_f(prog, f), dump_attr_f(prog, f));
-  const std::string body_h = frame(dump_h(prog, f), dump_attr_h(prog, f));
+  const std::string body_h = frame(dump_h(prog, f, -1), dump_attr_h(prog, f, -1));
   int gen = ++g_gen;
   auto stamped = [&](const char* place, const std::string& body) {
     return "gen " + std::to_string(gen) + "\nwhere " + place + "\n" + body;
@@ -1663,5 +1684,25 @@ void write_flow_at(const Program& prog, const std::string& source_path, bool for
 void write_flow(const Program& prog, const std::string& source_path) { write_flow_at(prog, source_path, false); }
 
 void write_flow_stored(const Program& prog, const std::string& source_path) { write_flow_at(prog, source_path, true); }
+
+std::string flow_text(const Program& prog, uint32_t fn) {
+  if (fn >= prog.fns.size()) return {};
+  Flow f = build(prog);
+  const BcFunc& body = prog.fns[fn];
+  const char* reason = !body.gpu_ops ? "host" : body.scalar_ctrl ? "scalar" : "short";
+  std::ostringstream o;
+  o << frame(dump_h(prog, f, static_cast<int32_t>(fn)), dump_attr_h(prog, f, static_cast<int32_t>(fn)));
+  o << "<<<start_descriptor>>>\n";
+  o << "static " << body.shape.name << " drop=" << body.drop_n << " reuse=" << body.reuse_n << " inc=" << body.inc_n
+    << " range=" << body.range_n << " forward=" << body.forward_n << " cost=unknown pointers cell="
+    << (body.cell_ptr ? "yes" : "-") << " comptime=" << body.comptime << " divzero=" << body.divzero
+    << " parallel=" << body.parallel << " require=" << (body.require ? "yes" : "-")
+    << " onfail=" << (body.onfail_lab >= 0 ? "yes" : "-") << " gpu=" << (body.gpu ? "yes" : "-") << "\n";
+  o << "device " << body.shape.name << " run=cpu reason=" << reason << " gpu-ops=" << (body.gpu_ops ? "yes" : "no")
+    << "\n";
+  o << "shape " << shape_fn(body.shape) << "\n";
+  o << "<<<end_descriptor>>>\n";
+  return o.str();
+}
 
 }  // namespace tp

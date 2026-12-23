@@ -1,0 +1,46 @@
+fn side in[] out[rel] {
+  i32 a = ref in["L"];
+  i32 b = ref in["R"];
+  return link in[a, b, 3];
+}
+fn own in[i32 mode, rel e] out[rel] {
+  i32 a = ref in["L"];
+  i32 b = ref in["R"];
+  if mode == 0 {
+    return link in[a, b, 1];
+  }
+  i32 w = edit in[e, a, b, 2];
+  if w != 1 {
+    return e;
+  }
+  return e;
+}
+fn own_b in[i32 mode, rel e] out[rel] {
+  i32 a = ref in["L"];
+  i32 b = ref in["R"];
+  if mode == 0 {
+    return link in[a, b, 1];
+  }
+  i32 w = edit in[e, a, b, 1];
+  if w != 1 {
+    return e;
+  }
+  return e;
+}
+fn main in[] out[i32] {
+  rel s = side in[];
+  rel e = own in[0, s];
+  i32 n = mutate in["own", "own_b"];
+  rel edited = own in[1, e];
+  rel extra = own in[0, e];
+  i32 back = rollback in["own"];
+  rel again = own in[0, e];
+  if n != 1 { return 1; }
+  if back != 1 { return 2; }
+  if dir in[e] != 1 { return 3; }
+  if dir in[s] != 3 { return 4; }
+  if edited != e { return 5; }
+  if again == extra { return 6; }
+  if dir in[again] != 1 { return 7; }
+  return 0;
+}

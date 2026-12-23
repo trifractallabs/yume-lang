@@ -236,6 +236,10 @@ A `rel` is a handle into one process-wide table. It is not a `T*` and it is not 
 
 `edit in[rel, origin, dest, dir]` rewrites those three fields and returns `i32` `1`. `setstrength`, `setpattern`, and `setkind` write one field. Kind `1` is gated: a write returns `0` and does not change the row. `admit in[rel]` turns a gated row into plain. Kind `2` is sealed. Kind `3` is opaque. A write of either fails, `sealed rel` or `opaque rel`, and `pattern` can still be read. `seal in[rel]` sets kind `2`. A sealed or opaque row is not admitted.
 
+The segment of a row is the function that executed `link`. The handle is that row's index for the life of the process. The index is not filled again. A write from any other function fails, `rel owned by <name>`. `link` in the other function creates a new row in its own segment. It does not change this one. Nodes stay interned by name for the whole process.
+
+`mutate` and `replace` store that function's rows in the commit, next to the body, under the same ids. `rollback` of that function puts those rows back from the parent commit. A row the function created after that commit is marked absent, and its index stays reserved. A row owned by any other function is left where it is. `--rollback` moves the git record only, the same way it does not restore bytecode.
+
 ## Live index
 
 Every completed compile rewrites the call index from the bytecode after eval. A live `replace` or `rollback` rewrites it again. The write is a temporary file renamed into place. The whole graph is rebuilt, so a caller's effect follows the new body. It is not patched one edge at a time. A listing does not rebuild it, and machine code is not read back.
@@ -276,11 +280,17 @@ The diff text is not loaded back as bytecode. Inside this process the previous b
 
 `rollback in["name"]` returns `i32` `1` and puts that body back, moves `fn/<name>` to its parent, drops the native page, and rewrites the graph. `rollback in["name", count]` does that `count` times and returns how many steps actually moved. `0` means there was nothing to restore. A new `replace` drops the steps that were undone. The function that is running this call is refused: `rollback of a running function`. `replace` of that same function is `replace of a running function`. `--rollback` only moves every function branch back one commit and prints `rollback N`. It does not change bytecode.
 
+`code in["name", buf]` copies the live bytecode of `name` into an `i32` array, one byte per cell, and returns the length. `code in["name", ptr, count]` writes the same bytes through an `i32*`. `segment` takes the same two shapes and copies that function's live rows, in the snapshot text a commit stores. `index` takes the same two shapes and copies the flow record of that one function: its effect, its callers, its blocks, the `branch` `depend` `use` and `call` edges, the hidden loops it owns, and the attribute marks. After that record it appends the descriptor eval and lower already computed for that body: the `static` line (`drop`, `reuse`, `inc`, `range`, `forward`, `cost=unknown`, the cell pointer, `comptime`, `divzero`, `parallel`, `require`, `onfail`, `gpu`), the `device` line (`run=cpu`, `reason=host|scalar|short`, `gpu-ops`), and the `shape` line. A fact that was not computed is absent. `ffi`, a native page, and a cycle count are not invented. That flow text is the same text a publish writes for those lines. The descriptor is not written into the published file. The read is rebuilt from the bytecode at the read. It does not write a file and it does not carry a `gen` stamp. `flow Name to Name` is a layout row. It is not this read. Any of these reads is allowed while the function is running, and any may name a function this call is not inside. A missing function is a compile error. A buffer shorter than the text is `code does not fit`, `segment does not fit`, or `index does not fit`. The text is the body the interpreter will run, or the index of that body. It is not source, and it is not a program counter. A local array is filled with zeros in that body, so the body is larger than the array. A function reads itself into a buffer it was given.
+
+`halt in["name", "next"]` stages `next` onto `name`. The two functions must have the same inputs and the same outputs. It does not have to be `@inlined`. The same body returns `0` and does not stop. A different body is recorded (`why: halt`), the native page is dropped, and the graph is rewritten. If `name` is the function this call is inside, the old frame is abandoned and that function is entered again from the first instruction with the same arguments. The old body does not continue, and it does not see the result of `halt`. The caller sees the return of the restarted body. If `name` is not on the stack, the new body is installed and `halt` returns `1`. If `name` is on the stack under this call, that is `halt of a running function`. A restart that does not settle is `halt did not settle`.
+
 `compare in["a", "b"]` returns `1` when both `fn/` branches exist and their trees differ, and `0` otherwise. It does not check out either branch. The summary gains a section whose line is `why: compare`. A missing branch is `0`, not a failure.
+
+`merge in["name"]` is a 3-way merge of that function's rows. The base is the parent snapshot, theirs is the branch tip, and ours is the live table. `1` applies it. `0` is a conflict and the live rows stay as they are. A row only one side has comes along. Two edits of the same field disagree, and that is a conflict. A sealed or opaque row is taken whole from the one side that changed it, or it conflicts. It is not merged field by field. The summary line is `why: merge`.
 
 A commit stays alive only while some ref reaches it. Text in a blob does not. Before a branch ref moves, the tip being left behind is made a parent of `refs/heads/oplog`, in the same bare repo. One oplog commit can parent every tip one operation abandoned. A later `git merge-base --is-ancestor <abandoned> refs/heads/oplog` succeeds, so the body is not an orphan for `git gc` to drop. The reflog is also turned on (`core.logAllRefUpdates always`); it is not the thing that keeps the commit. This is not a worktree and it is not Jujutsu. A worktree, or a jj workspace, is another checkout, and that is more disk traffic. jj does not drive git worktrees. A colocated jj repo re-reads every git ref on each command, and that gets slower as the refs grow. The piece worth taking from jj is the operation log: one record of every ref an operation moved, so a selective undo can still see those commits. That record is `refs/heads/oplog`.
 
-`rollback` and `annot` are rejected on every listing: `rollback is a host record`, `annot is a host record`. `replace` has no listing row either.
+`rollback` and `annot` are rejected on every listing: `rollback is a host record`, `annot is a host record`. `code`, `segment`, `index`, and `halt` are the same: `self is a host record`. `replace` has no listing row either.
 
 ## Layout flow
 
@@ -410,6 +420,10 @@ swap in[&a, &b];
 | `annot` | Chooses `ram`, `disk`, or `both` for the call index. Host only. |
 | `flush` | Writes the stored index from the bytecode. Host only. |
 | `compare` | `1` when two `fn/` branches differ. Host only. |
+| `merge` | 3-way merge of one function's rows. `0` leaves the live rows. Host only. |
+| `code` | Copies one live bytecode body into an `i32` array. Host only. |
+| `segment` | Copies one live relation segment into an `i32` array. Host only. |
+| `halt` | Installs a same-shape body. A running function restarts from the top. Host only. |
 | `rng` `rand` `randf` | The engine, an integer draw, a `f64` draw. |
 | `dpbusd` | One VNNI dot of bytes into an `i32`. |
 | `loadbmp` `loadbytes` `loadfile` `savebmp` `saveArrayAsbmp` | The file operations above. |

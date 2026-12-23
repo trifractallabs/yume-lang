@@ -1,0 +1,11 @@
+fn hot in[] out[rel] {
+  i32 a = ref in["L"];
+  i32 b = ref in["R"];
+  return link in[a, b, 1];
+}
+fn main in[] out[i32] {
+  i32 a = ref in["L"];
+  i32 b = ref in["R"];
+  rel e = hot in[];
+  return edit in[e, a, b, 2];
+}

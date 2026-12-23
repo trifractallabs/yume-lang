@@ -6,6 +6,10 @@
 
 namespace tp {
 
+/* The bytecode text of one function. This is the body the interpreter runs.
+   It is not source, and it is not a program counter. */
+std::string body_text(const BcFunc& fn);
+
 /* A mutation is a fork, not a coordinate. The parent commit is the body
    before eval. The child is the body after. Git is required. The repo is
    not the source checkout. */
@@ -40,7 +44,9 @@ void install_body(BcFunc& dst, const BcFunc& src);
 
 /* Move fn/<name> back one commit and rewrite that function's summary.
    0 if there is no parent commit. Does not restore a running body.
-   The commit that was left stays reachable from refs/heads/oplog. */
+   Restores that function's relation rows from the parent snapshot.
+   Rows owned by any other function stay. The commit that was left stays
+   reachable from refs/heads/oplog. */
 int rollback_record(const std::string& src, const std::string& name);
 /* Every function branch, one commit each. Returns how many moved. */
 int rollback_all(const std::string& src);
@@ -48,6 +54,14 @@ int rollback_all(const std::string& src);
 /* Diff two function branches into the summary. 1 if both exist and differ.
    0 if they match or either branch is absent. Does not change bytecode. */
 int compare_live(const std::string& src, const std::string& a, const std::string& b);
+/* 3-way merge of one function's relation rows. Base is the parent snapshot,
+   theirs is the branch tip, ours is the live table. 1 applies. 0 is a
+   conflict and changes nothing. A row only one side has comes along.
+   Sealed and opaque rows are not merged field by field. */
+int merge_live(const std::string& src, const std::string& name);
+/* True after this process has installed a body for name. A segment-only
+   rollback is allowed only when this is false. */
+bool body_tracked(const std::string& name);
 /* Write the stored index from the bytecode and the stored summary from
    the records already in memory. Returns 1. */
 int flush_annot(const Program& prog, const std::string& src);
