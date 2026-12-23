@@ -1091,10 +1091,39 @@ uint64_t run_once(Program& prog, int index, const std::vector<uint64_t>& args, i
           at_slot(in.dst) = static_cast<uint64_t>(compare_live(fork_src, left, right));
         } else if (in.imm == 3) {
           at_slot(in.dst) = static_cast<uint64_t>(merge_live(fork_src, in.note));
+        } else if (in.imm == 4) {
+          if (in.args.size() != 3) throw Fail("interpret", "step wants five arguments", in.line, 0);
+          int32_t trial = static_cast<int32_t>(at_slot(in.lhs));
+          int32_t body = static_cast<int32_t>(at_slot(in.rhs));
+          double seconds = 0;
+          double value = 0;
+          std::memcpy(&seconds, &at_slot(in.args[0]), 8);
+          std::memcpy(&value, &at_slot(in.args[1]), 8);
+          int32_t decision = static_cast<int32_t>(at_slot(in.args[2]));
+          static int opened = 0;
+          FILE* out = std::fopen("stepstaken.md", opened ? "a" : "w");
+          if (!out) throw Fail("interpret", "step cannot write stepstaken.md", in.line, 0);
+          if (!opened) {
+            std::fputs("# steps\n\n", out);
+            std::fputs("Each row is one trial. `fast` is the straight polynomial. `mid` and `slow` return the same value and then waste time. `bad` returns 0. A correct batch is 288, which is 8 times 36, and the same body at `x = 0` must be 1. `take` is the first correct time. `replace` is a faster correct time. `keep` is correct and slower. `reject` fails the value check. `install` is the body copied onto `live`.\n\n", out);
+            std::fputs("| trial | body | seconds | value | decision |\n", out);
+            std::fputs("|---:|---|---:|---:|---|\n", out);
+            opened = 1;
+          }
+          const char* names[] = {"fast", "mid", "slow", "bad"};
+          const char* who = (body >= 0 && body < 4) ? names[body] : "?";
+          const char* what = "reject";
+          if (decision == 1) what = "take";
+          else if (decision == 2) what = "keep";
+          else if (decision == 3) what = "replace";
+          else if (decision == 4) what = "install";
+          if (decision == 4) std::fprintf(out, "| install | %s | | %.9f | install |\n", who, value);
+          else std::fprintf(out, "| %d | %s | %.9f | %.9f | %s |\n", trial, who, seconds, value, what);
+          std::fclose(out);
         } else {
           throw Fail("interpret", "annot opcode", in.line, 0);
         }
-        note_slot(in.dst, in.line);
+        if (in.imm != 4) note_slot(in.dst, in.line);
         break;
       }
       case Op::Self: {

@@ -243,7 +243,6 @@ void reads_of(const Insn& in, uint32_t n, std::vector<int32_t>& out) {
     case Op::Freemem:
     case Op::Mutate:
     case Op::Replace:
-    case Op::Annot:
     case Op::Trap:
     case Op::Start:
     case Op::Clock:
@@ -251,6 +250,13 @@ void reads_of(const Insn& in, uint32_t n, std::vector<int32_t>& out) {
       break;
     case Op::Rollback:
       if (in.imm == 1) push_slot(out, in.lhs, n);
+      break;
+    case Op::Annot:
+      if (in.imm == 4) {
+        push_slot(out, in.lhs, n);
+        push_slot(out, in.rhs, n);
+        for (uint32_t arg : in.args) push_slot(out, arg, n);
+      }
       break;
     case Op::Self:
       if (in.imm != 2) {

@@ -870,6 +870,22 @@ struct Lowerer {
           put(in);
           return dst;
         }
+        if (e.name == "step") {
+          if (e.args.size() != 5) throw Fail("bytecode", "step wants five arguments", e.line, e.col);
+          Insn in;
+          in.op = Op::Annot;
+          in.imm = 4;
+          in.atom = unit->atom_i32;
+          in.dst = 0xffffffffu;
+          in.lhs = emit_expr(*e.args[0]);
+          in.rhs = emit_expr(*e.args[1]);
+          in.args.push_back(emit_expr(*e.args[2]));
+          in.args.push_back(emit_expr(*e.args[3]));
+          in.args.push_back(emit_expr(*e.args[4]));
+          in.line = e.line;
+          put(in);
+          return 0xffffffffu;
+        }
         if (e.name == "now") {
           uint32_t dst = fresh("now");
           Insn in;

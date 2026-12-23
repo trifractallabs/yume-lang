@@ -298,8 +298,15 @@ void drop_unread(BcFunc& fn, int& dropped) {
       case Op::Freemem:
       case Op::Mutate:
       case Op::Replace:
-      case Op::Annot:
       case Op::Trap:
+      case Op::Annot:
+        if (in.imm == 4) {
+          if (in.lhs < fn.nslots) used[in.lhs] = 1;
+          if (in.rhs < fn.nslots) used[in.rhs] = 1;
+          for (uint32_t arg : in.args)
+            if (arg < fn.nslots) used[arg] = 1;
+        }
+        break;
       case Op::StaticInit:
       case Op::Start:
       case Op::Clock:

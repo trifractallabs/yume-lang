@@ -587,6 +587,10 @@ test: tpcc
 	rm -f tests/opt.tpth_d tests/opt.tpth_f tests/opt.tpth_fh
 	./tpcc --run tests/opt.tpth_s | grep -qx 'result 0'
 	grep -q 'why: halt' tests/opt.tpth_d
+	grep -q '| 0 | fast |' stepstaken.md
+	grep -q '| reject |' stepstaken.md
+	grep -q '| install | fast |' stepstaken.md
+	rm -f stepstaken.md
 	rm -rf tests/opt.tpth_s.tpth_fork.git
 	rm -f tests/opt.tpth_d tests/opt.tpth_f tests/opt.tpth_fh
 

@@ -534,7 +534,7 @@ struct Binder {
     fn.shape.name = qname;
     if (!method && (raw == "threads" || raw == "freemem" || raw == "mutate" || raw == "replace" || raw == "rollback" ||
                     raw == "annot" || raw == "flush" || raw == "compare" || raw == "merge" || raw == "code" ||
-                    raw == "segment" || raw == "halt" || raw == "index" || raw == "now" || raw == "ref" || raw == "link" || raw == "origin" ||
+                    raw == "segment" || raw == "halt" || raw == "index" || raw == "now" || raw == "step" || raw == "ref" || raw == "link" || raw == "origin" ||
                     raw == "dest" || raw == "dir" || raw == "strength" || raw == "pattern" || raw == "kind" || raw == "walk" ||
                     raw == "edit" || raw == "seal" || raw == "setstrength" || raw == "setpattern" || raw == "setkind" ||
                     raw == "admit")) {
@@ -1546,6 +1546,31 @@ std::unique_ptr<Expr> Binder::call_expr(const Atom* expect, bool as_value) {
     node->args.push_back(std::move(data));
     node->args.push_back(std::move(width));
     node->args.push_back(std::move(height));
+    return node;
+  }
+  if (name.text == "step") {
+    if (as_value) throw Fail("bind", "step has no result", name.line, name.col);
+    auto trial = expr(types.find("i32"));
+    if (!trial->atom || trial->atom->name != "i32") throw Fail("bind", "step wants a trial", name.line, name.col);
+    c.expect(TokenKind::Comma, ",");
+    auto body = expr(types.find("i32"));
+    if (!body->atom || body->atom->name != "i32") throw Fail("bind", "step wants a body", name.line, name.col);
+    c.expect(TokenKind::Comma, ",");
+    auto seconds = expr(types.find("f64"));
+    if (!seconds->atom || seconds->atom->name != "f64") throw Fail("bind", "step wants seconds", name.line, name.col);
+    c.expect(TokenKind::Comma, ",");
+    auto value = expr(types.find("f64"));
+    if (!value->atom || value->atom->name != "f64") throw Fail("bind", "step wants a value", name.line, name.col);
+    c.expect(TokenKind::Comma, ",");
+    auto decision = expr(types.find("i32"));
+    if (!decision->atom || decision->atom->name != "i32") throw Fail("bind", "step wants a decision", name.line, name.col);
+    c.expect(TokenKind::RBracket, "]");
+    node->atom = nullptr;
+    node->args.push_back(std::move(trial));
+    node->args.push_back(std::move(body));
+    node->args.push_back(std::move(seconds));
+    node->args.push_back(std::move(value));
+    node->args.push_back(std::move(decision));
     return node;
   }
   if (name.text == "now") {

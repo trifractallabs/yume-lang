@@ -353,7 +353,7 @@ inline void arch_require(Target target, const Insn& in) {
     throw Fail(target_name(target), "rollback is a host record", in.line, 0);
   }
   if (in.op == Op::Annot) {
-    const char* why = in.imm == 3 ? "merge is a host record" : "annot is a host record";
+    const char* why = in.imm == 3 ? "merge is a host record" : in.imm == 4 ? "step is a host record" : "annot is a host record";
     throw Fail(target_name(target), why, in.line, 0);
   }
   if (in.op == Op::Self) {

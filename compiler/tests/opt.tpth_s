@@ -1,8 +1,8 @@
-// 200 timed trials of one short polynomial. Three bodies, one shape.
-// fast is the straight Horner. slow is the same value with a wasted loop.
-// bad is the wrong value. A trial counts only when the batch is 576,
-// which is 16 times 36. The lowest time among those wins, and halt
-// installs that body onto live.
+// Four bodies, 200 trials. fast, mid, and slow are the same polynomial.
+// mid and slow then waste time. bad returns 0. A trial is 8 calls at
+// x = 1, so a correct batch is 288. The same body at x = 0 must be 1.
+// Each trial is one row in stepstaken.md. The fastest correct body is
+// copied onto live.
 
 fn poly in[f64 x] out[f64] {
   f64 y = 8.0;
@@ -20,14 +20,22 @@ fn fast in[f64 x] out[f64] {
   return poly in[x];
 }
 
-fn slow in[f64 x] out[f64] {
+fn waste in[f64 x, i32 n] out[f64] {
   f64 y = poly in[x];
   i32 i = 0;
   loop {
-    if !(i < 256) { leave; }
+    if !(i < n) { leave; }
     i = i + 1;
   }
   return y;
+}
+
+fn mid in[f64 x] out[f64] {
+  return waste in[x, 32];
+}
+
+fn slow in[f64 x] out[f64] {
+  return waste in[x, 128];
 }
 
 fn bad in[f64 x] out[f64] {
@@ -38,16 +46,19 @@ fn live in[f64 x] out[f64] {
   return 0.0;
 }
 
+fn one in[i32 k, f64 x] out[f64] {
+  if k == 0 { return fast in[x]; }
+  if k == 1 { return mid in[x]; }
+  if k == 2 { return slow in[x]; }
+  return bad in[x];
+}
+
 fn batch in[i32 k] out[f64] {
   f64 s = 0.0;
   i32 i = 0;
   loop {
-    if !(i < 16) { leave; }
-    f64 y = 0.0;
-    if k == 0 { y = fast in[1.0]; }
-    if k == 1 { y = slow in[1.0]; }
-    if k == 2 { y = bad in[1.0]; }
-    s = s + y;
+    if !(i < 8) { leave; }
+    s = s + one in[k, 1.0];
     i = i + 1;
   }
   return s;
@@ -60,22 +71,32 @@ fn main in[] out[i32] {
   f64 best = 0.0;
   loop {
     if !(trial < 200) { leave; }
-    i32 k = trial % 3;
+    i32 k = trial % 4;
     f64 t0 = now in[];
     f64 s = batch in[k];
     f64 t1 = now in[];
     f64 dt = t1 - t0;
-    if s == 576.0 {
-      if have == 0 {
-        have = 1;
-        best = dt;
-        win = k;
-      }
-      if dt < best {
-        best = dt;
-        win = k;
+    f64 z = one in[k, 0.0];
+    i32 decision = 0;
+    if s == 288.0 {
+      if z == 1.0 {
+        if have == 0 {
+          have = 1;
+          best = dt;
+          win = k;
+          decision = 1;
+        }
+        if decision == 0 {
+          if dt < best {
+            best = dt;
+            win = k;
+            decision = 3;
+          }
+        }
+        if decision == 0 { decision = 2; }
       }
     }
+    step in[trial, k, dt, s, decision];
     trial = trial + 1;
   }
   if have != 1 { return 3; }
@@ -84,5 +105,8 @@ fn main in[] out[i32] {
   if h != 1 { return 4; }
   f64 y = live in[1.0];
   if y != 36.0 { return 2; }
+  f64 z = live in[0.0];
+  if z != 1.0 { return 5; }
+  step in[0, win, 0.0, y, 4];
   return 0;
 }
