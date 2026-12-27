@@ -740,9 +740,9 @@ def main():
         bad += 1
         print(f"gap  symbol: {got}")
     if bad == 0:
-        print("1.3 tripar")
+        print("1.4")
     else:
-        print(f"not 1.3 tripar: {bad} gaps")
+        print(f"not 1.4: {bad} gaps")
     return 1 if bad else 0
 
 

@@ -96,7 +96,7 @@ fn main in[] out[i32] {
         if decision == 0 { decision = 2; }
       }
     }
-    step in[trial, k, dt, s, decision];
+    steps in[trial, k, dt, s, decision];
     trial = trial + 1;
   }
   if have != 1 { return 3; }
@@ -107,6 +107,6 @@ fn main in[] out[i32] {
   if y != 36.0 { return 2; }
   f64 z = live in[0.0];
   if z != 1.0 { return 5; }
-  step in[0, win, 0.0, y, 4];
+  steps in[0, win, 0.0, y, 4];
   return 0;
 }

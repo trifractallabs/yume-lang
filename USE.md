@@ -1,6 +1,6 @@
 # Use guide
 
-This is language spec 1.0. The language is **yume**. The extensions stay `.tpth_s`, `.tpth_f`, and `.tpth_fh`. The compiler release is 1.3 tripar. The compiler is `tpcc`. The system is UMMES. The forms in this file run on the interpreter and on the amd64 listing, or both reject them. [notes/1.3.md](notes/1.3.md) records what landed in that release and what stays cut. [MATRIX.md](MATRIX.md) is older and does not win where they differ. A program with `fn main` is parsed by one front end. A file with no `fn main` is not a program.
+This is language spec 1.0. The language is **yume**. The extensions stay `.tpth_s`, `.tpth_f`, and `.tpth_fh`. The compiler release is 1.4. The compiler is `tpcc`. The system is UMMES. The forms in this file run on the interpreter and on the amd64 listing, or both reject them. [notes/1.4.md](notes/1.4.md) records what landed in that release. [notes/1.3.md](notes/1.3.md) is the previous release. [MATRIX.md](MATRIX.md) is older and does not win where they differ. A program with `fn main` is parsed by one front end. A file with no `fn main` is not a program.
 
 `()` groups. It never calls and it never takes an attribute argument. `[]` does.
 
@@ -162,7 +162,7 @@ fn main in[] out[i32] {
 
 `@inlined` on a pure scalar `i32`, `i64`, or `bool` function asks the interpreter to compile that function, check it against the oracle, and call the native symbol. A call, a print, a watch, a file load or save, or a pointer is rejected. `replace in["live", "next"]` swaps that native page for the body of `next`, which must be the same shape. The hook warns and holds the function first. A call while the hold is set is `jit replace is not ready`. The old page is not patched. The result is `i32` `1` when the new page matches the oracle.
 
-`@time["name"] watch <f64> { }` measures the brace with a monotonic clock and prints `name`, the seconds, and the `f64`. `now in[]` is that same clock as an `f64`, so a program can compare two times itself. `step in[trial, body, seconds, value, decision]` appends one row to `stepstaken.md` in the current directory. Decision `0` is `reject`, `1` is `take`, `2` is `keep`, `3` is `replace`, and `4` is `install`. Body `0` through `3` are `fast`, `mid`, `slow`, and `bad`.
+`@time["name"] watch <f64> { }` measures the brace with a monotonic clock and prints `name`, the seconds, and the `f64`. `now in[]` is that same clock as an `f64`, so a program can compare two times itself. `steps in[trial, body, seconds, value, decision]` appends one row to `stepstaken.md` in the current directory. Decision `0` is `reject`, `1` is `take`, `2` is `keep`, `3` is `replace`, and `4` is `install`. Body `0` through `3` are `fast`, `mid`, `slow`, and `bad`.
 
 ## Control
 

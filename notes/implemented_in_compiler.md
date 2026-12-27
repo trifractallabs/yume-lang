@@ -1,6 +1,6 @@
 # Implemented in the compiler
 
-UMMES, release 1.3 tripar. Pronounced "yu-mees": the unified multimodal execution system. This file is what `tpcc --asm` and `tpcc --target amd64` actually emit. The front end is shared with the interpreter. The interpreter is the oracle: [implemented_in_enterpreter.md](implemented_in_enterpreter.md). A row that is present and wrong is [FIXES_NEEDED.md](FIXES_NEEDED.md), not here.
+UMMES, release 1.4. Pronounced "yu-mees": the unified multimodal execution system. This file is what `tpcc --asm` and `tpcc --target amd64` actually emit. The front end is shared with the interpreter. The interpreter is the oracle: [implemented_in_enterpreter.md](implemented_in_enterpreter.md). A row that is present and wrong is [FIXES_NEEDED.md](FIXES_NEEDED.md), not here.
 
 `yes` means the amd64 listing runs it. `no` means this backend does not. Bind rejects some rows before either host runs; those say `bind`.
 

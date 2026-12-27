@@ -870,8 +870,8 @@ struct Lowerer {
           put(in);
           return dst;
         }
-        if (e.name == "step") {
-          if (e.args.size() != 5) throw Fail("bytecode", "step wants five arguments", e.line, e.col);
+        if (e.name == "steps") {
+          if (e.args.size() != 5) throw Fail("bytecode", "steps wants five arguments", e.line, e.col);
           Insn in;
           in.op = Op::Annot;
           in.imm = 4;

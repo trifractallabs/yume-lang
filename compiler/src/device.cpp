@@ -1092,7 +1092,7 @@ uint64_t run_once(Program& prog, int index, const std::vector<uint64_t>& args, i
         } else if (in.imm == 3) {
           at_slot(in.dst) = static_cast<uint64_t>(merge_live(fork_src, in.note));
         } else if (in.imm == 4) {
-          if (in.args.size() != 3) throw Fail("interpret", "step wants five arguments", in.line, 0);
+          if (in.args.size() != 3) throw Fail("interpret", "steps wants five arguments", in.line, 0);
           int32_t trial = static_cast<int32_t>(at_slot(in.lhs));
           int32_t body = static_cast<int32_t>(at_slot(in.rhs));
           double seconds = 0;
@@ -1102,7 +1102,7 @@ uint64_t run_once(Program& prog, int index, const std::vector<uint64_t>& args, i
           int32_t decision = static_cast<int32_t>(at_slot(in.args[2]));
           static int opened = 0;
           FILE* out = std::fopen("stepstaken.md", opened ? "a" : "w");
-          if (!out) throw Fail("interpret", "step cannot write stepstaken.md", in.line, 0);
+          if (!out) throw Fail("interpret", "steps cannot write stepstaken.md", in.line, 0);
           if (!opened) {
             std::fputs("# steps\n\n", out);
             std::fputs("Each row is one trial. `fast` is the straight polynomial. `mid` and `slow` return the same value and then waste time. `bad` returns 0. A correct batch is 288, which is 8 times 36, and the same body at `x = 0` must be 1. `take` is the first correct time. `replace` is a faster correct time. `keep` is correct and slower. `reject` fails the value check. `install` is the body copied onto `live`.\n\n", out);

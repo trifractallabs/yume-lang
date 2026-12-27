@@ -1,6 +1,6 @@
 # Stage 1.3 — strength reduction and pattern analysis
 
-Not a separate release. The compiler is 1.3 tripar. This note is the strength-reduction rung. A hint is a request on one function. Eval runs it after const-fold and before the unread-write drop. No hint means the multiply stays a multiply. A vector is not rewritten by a hint. `vfmadd` stays refused.
+Shipped inside 1.3 tripar. The compiler release is now 1.4. This note is the strength-reduction rung. A hint is a request on one function. Eval runs it after const-fold and before the unread-write drop. No hint means the multiply stays a multiply. A vector is not rewritten by a hint. `vfmadd` stays refused.
 
 `sera5m/ikitaku` is still not a dependency. It is a reasoner over a read-only graph, not a rewrite of these opcodes. The match is a walk of the bytecode, which is the tree the op table already required. `7etsuo/x86` is still a reference sheet, not a library.
 
